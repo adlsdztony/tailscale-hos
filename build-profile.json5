@@ -1,24 +1,9 @@
 {
   "app": {
-    "signingConfigs": [
-      {
-        "name": "default",
-        "type": "HarmonyOS",
-        "material": {
-          "certpath": "<removed>",
-          "keyAlias": "debugKey",
-          "keyPassword": "<removed>",
-          "profile": "<removed>",
-          "signAlg": "SHA256withECDSA",
-          "storeFile": "<removed>",
-          "storePassword": "<removed>"
-        }
-      }
-    ],
+    "signingConfigs": [],
     "products": [
       {
         "name": "default",
-        "signingConfig": "default",
         "targetSdkVersion": "26.0.0",
         "compatibleSdkVersion": "26.0.0",
         "runtimeOS": "HarmonyOS",

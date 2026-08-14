@@ -1,0 +1,81 @@
+# Tailscale HOS
+
+An experimental, unofficial native Tailscale client for HarmonyOS PC. It uses
+HarmonyOS `VpnExtensionAbility` / `VpnConnection` for the system TUN interface
+and embeds the upstream Tailscale Go networking core.
+
+## Current beta
+
+- Browser-based Tailscale login
+- Tailnet IPv4 address and peer list
+- Copy peer names and IP addresses
+- MagicDNS and Tailscale Apps / App Connector routing
+- Exit-node selection
+- System status bar icon with hide-to-tray behavior
+- ARM64 HarmonyOS PC support
+
+The first beta was tested on a physical ARM64 HarmonyOS PC running API 26.
+Traffic remains connected after the main window is closed, and the system
+status bar item can restore or exit the application.
+
+## Install
+
+The beta HAP is developer-signed. The target HarmonyOS PC must be in developer
+mode and accepted by the signing profile.
+
+```powershell
+hdc install -r .\tailscale-hos-v0.1.0-beta.1-arm64.hap
+```
+
+Open **Tailscale HOS**, select **Connect**, and complete login in the browser.
+
+## Build
+
+The expected workspace layout is:
+
+```text
+harmonyos-tailscale-workspace/
+|-- tailscale/
+`-- hos_tailscale/
+```
+
+Requirements:
+
+- Windows and DevEco Studio
+- HarmonyOS SDK / Native SDK API 26
+- ARM64 target
+- A sibling checkout of the upstream `tailscale` repository
+- A HarmonyOS-compatible patched Go 1.26.6 toolchain for rebuilding the Go
+  shared library
+
+The repository includes the tested ARM64 `libtailscale_go.so`. Rebuilding that
+library currently requires Go runtime/linker compatibility changes for
+OpenHarmony musl and TLSDESC that have not yet been upstreamed.
+
+Configure application signing locally in DevEco Studio. Machine-specific
+certificates, profiles, paths, and passwords must not be committed.
+
+Build the HAP after the Go library is available:
+
+```powershell
+$env:DEVECO_SDK_HOME = 'C:\Program Files\Huawei\DevEco Studio\sdk'
+$env:JAVA_HOME = 'C:\Program Files\Huawei\DevEco Studio\jbr'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+
+& 'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat' `
+  assembleHap --mode module -p product=default -p module=entry@default `
+  -p buildMode=release --no-daemon
+```
+
+## Scope
+
+This beta does not implement Taildrop, Funnel, subnet-route advertisement,
+auto-update, or exit-node serving. It is intended for testing on HarmonyOS PC,
+not for production deployment.
+
+## Upstream
+
+The networking implementation comes from the open-source
+[Tailscale](https://github.com/tailscale/tailscale) project. Tailscale is a
+trademark of Tailscale Inc. This project is not affiliated with or endorsed by
+Tailscale Inc. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

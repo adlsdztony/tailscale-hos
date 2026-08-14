@@ -1,0 +1,17 @@
+export interface HosTailscaleNative {
+  getGoVersion(): string;
+  probeTunFd(fd: number): boolean;
+  getDefaultNetId(): number;
+  startTailscale(fd: number, stateDir: string, authKey: string, underlayNetId: number): string;
+  getTailscaleStatus(): string;
+  replaceTailscaleTunFd(fd: number): string;
+  stopTailscale(): void;
+}
+
+export const getGoVersion: () => string;
+export const probeTunFd: (fd: number) => boolean;
+export const getDefaultNetId: () => number;
+export const startTailscale: (fd: number, stateDir: string, authKey: string, underlayNetId: number) => string;
+export const getTailscaleStatus: () => string;
+export const replaceTailscaleTunFd: (fd: number) => string;
+export const stopTailscale: () => void;

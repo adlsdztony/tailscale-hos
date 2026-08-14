@@ -1,0 +1,78 @@
+package main
+
+/*
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"unsafe"
+)
+
+//export HosTailscaleVersion
+func HosTailscaleVersion() *C.char {
+	return C.CString(fmt.Sprintf("%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH))
+}
+
+//export HosTailscaleProbeTunFd
+func HosTailscaleProbeTunFd(fd C.int) C.int {
+	duplicate := C.dup(fd)
+	if duplicate < 0 {
+		return 0
+	}
+	C.close(duplicate)
+	return 1
+}
+
+//export HosTailscaleStart
+func HosTailscaleStart(fd C.int, stateDir *C.char, authKey *C.char, underlayNetID C.int) *C.char {
+	if underlayNetID < 0 {
+		return C.CString("invalid HarmonyOS underlay network ID")
+	}
+	if err := os.Setenv("TS_HARMONY_UNDERLAY_NET_ID", strconv.Itoa(int(underlayNetID))); err != nil {
+		return C.CString("failed to configure the HarmonyOS underlay network")
+	}
+	duplicate := C.dup(fd)
+	if duplicate < 0 {
+		return C.CString("failed to duplicate the HarmonyOS TUN fd")
+	}
+	if err := startTailscale(int(duplicate), C.GoString(stateDir), C.GoString(authKey)); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export HosTailscaleStatus
+func HosTailscaleStatus() *C.char {
+	return C.CString(tailscaleStatusJSON())
+}
+
+//export HosTailscaleReplaceTunFd
+func HosTailscaleReplaceTunFd(fd C.int) *C.char {
+	duplicate := C.dup(fd)
+	if duplicate < 0 {
+		return C.CString("failed to duplicate the replacement HarmonyOS TUN fd")
+	}
+	if err := replaceTailscaleTun(int(duplicate)); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
+//export HosTailscaleStop
+func HosTailscaleStop() {
+	stopTailscale()
+}
+
+//export HosTailscaleFree
+func HosTailscaleFree(value *C.char) {
+	C.free(unsafe.Pointer(value))
+}
+
+func main() {}

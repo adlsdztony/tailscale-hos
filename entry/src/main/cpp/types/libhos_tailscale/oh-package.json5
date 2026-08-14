@@ -1,0 +1,6 @@
+{
+  "name": "libhos_tailscale.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "HarmonyOS bridge for the Tailscale Go core"
+}

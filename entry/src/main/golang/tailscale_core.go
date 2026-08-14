@@ -10,13 +10,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strings"
 	"sync"
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
@@ -33,12 +37,29 @@ type tailscaleRuntime struct {
 }
 
 type statusResponse struct {
-	BackendState string      `json:"backendState"`
-	AuthURL      string      `json:"authURL,omitempty"`
-	TailscaleIPs []string    `json:"tailscaleIPs"`
-	VPN          vpnSnapshot `json:"vpn"`
-	Error        string      `json:"error,omitempty"`
-	Diagnostic   string      `json:"diagnostic,omitempty"`
+	BackendState string            `json:"backendState"`
+	AuthURL      string            `json:"authURL,omitempty"`
+	TailscaleIPs []string          `json:"tailscaleIPs"`
+	Machines     []machineResponse `json:"machines"`
+	ExitNodeID   string            `json:"exitNodeID,omitempty"`
+	AcceptRoutes bool              `json:"acceptRoutes"`
+	AcceptDNS    bool              `json:"acceptDNS"`
+	VPN          vpnSnapshot       `json:"vpn"`
+	Error        string            `json:"error,omitempty"`
+	Diagnostic   string            `json:"diagnostic,omitempty"`
+}
+
+type machineResponse struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	DNSName        string   `json:"dnsName,omitempty"`
+	HostName       string   `json:"hostName,omitempty"`
+	OS             string   `json:"os,omitempty"`
+	IPs            []string `json:"ips"`
+	Online         bool     `json:"online"`
+	Self           bool     `json:"self"`
+	ExitNode       bool     `json:"exitNode"`
+	ExitNodeOption bool     `json:"exitNodeOption"`
 }
 
 var coreState struct {
@@ -135,8 +156,8 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 
 	prefs := ipn.NewPrefs()
 	prefs.WantRunning = true
-	prefs.CorpDNS = false
-	prefs.RouteAll = false
+	prefs.CorpDNS = true
+	prefs.RouteAll = true
 	prefs.NetfilterMode = preftype.NetfilterOff
 	prefs.AutoUpdate.Check = false
 	if err := backend.Start(ipn.Options{UpdatePrefs: prefs, AuthKey: authKey}); err != nil {
@@ -200,16 +221,34 @@ func tailscaleStatusJSON() string {
 	response := statusResponse{
 		BackendState: "Stopped",
 		TailscaleIPs: []string{},
+		Machines:     []machineResponse{},
 		Error:        coreState.lastErr,
 		Diagnostic:   latestDiagnostic(),
 	}
 	if coreState.runtime != nil {
-		status := coreState.runtime.backend.StatusWithoutPeers()
+		status := coreState.runtime.backend.Status()
 		response.BackendState = status.BackendState
 		response.AuthURL = status.AuthURL
 		for _, address := range status.TailscaleIPs {
 			response.TailscaleIPs = append(response.TailscaleIPs, address.String())
 		}
+		if prefs := coreState.runtime.backend.Prefs(); prefs.Valid() {
+			response.AcceptRoutes = prefs.RouteAll()
+			response.AcceptDNS = prefs.CorpDNS()
+			response.ExitNodeID = string(prefs.ExitNodeID())
+		}
+		if status.Self != nil {
+			response.Machines = append(response.Machines, machineStatus(status.Self, true))
+		}
+		for _, peer := range status.Peer {
+			response.Machines = append(response.Machines, machineStatus(peer, false))
+		}
+		sort.Slice(response.Machines, func(i, j int) bool {
+			if response.Machines[i].Self != response.Machines[j].Self {
+				return response.Machines[i].Self
+			}
+			return strings.ToLower(response.Machines[i].Name) < strings.ToLower(response.Machines[j].Name)
+		})
 		response.VPN = coreState.runtime.facade.Snapshot()
 	}
 	data, err := json.Marshal(response)
@@ -217,6 +256,56 @@ func tailscaleStatusJSON() string {
 		return `{"backendState":"Error","error":"failed to encode status"}`
 	}
 	return string(data)
+}
+
+func machineStatus(peer *ipnstate.PeerStatus, self bool) machineResponse {
+	dnsName := strings.TrimSuffix(peer.DNSName, ".")
+	name := peer.HostName
+	if name == "" {
+		name = dnsName
+		if dot := strings.IndexByte(name, '.'); dot > 0 {
+			name = name[:dot]
+		}
+	}
+	if name == "" {
+		name = string(peer.ID)
+	}
+	machine := machineResponse{
+		ID:             string(peer.ID),
+		Name:           name,
+		DNSName:        dnsName,
+		HostName:       peer.HostName,
+		OS:             peer.OS,
+		IPs:            make([]string, 0, len(peer.TailscaleIPs)),
+		Online:         peer.Online,
+		Self:           self,
+		ExitNode:       peer.ExitNode,
+		ExitNodeOption: peer.ExitNodeOption,
+	}
+	for _, address := range peer.TailscaleIPs {
+		machine.IPs = append(machine.IPs, address.String())
+	}
+	return machine
+}
+
+func setTailscaleExitNode(stableID string) error {
+	coreState.Lock()
+	defer coreState.Unlock()
+	if coreState.runtime == nil {
+		return errors.New("Tailscale core is not running")
+	}
+	_, err := coreState.runtime.backend.EditPrefs(&ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{
+			ExitNodeID: tailcfg.StableNodeID(stableID),
+		},
+		ExitNodeIDSet: true,
+	})
+	if err != nil {
+		coreState.lastErr = err.Error()
+		return err
+	}
+	coreState.lastErr = ""
+	return nil
 }
 
 func stopTailscale() {

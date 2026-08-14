@@ -14,6 +14,7 @@ using GoProbeTunFdFn = int (*)(int);
 using GoStartFn = char *(*)(int, const char *, const char *, int);
 using GoStatusFn = char *(*)();
 using GoReplaceTunFdFn = char *(*)(int);
+using GoSetExitNodeFn = char *(*)(const char *);
 using GoStopFn = void (*)();
 using GoFreeFn = void (*)(char *);
 
@@ -24,6 +25,7 @@ struct GoApi {
     GoStartFn start = nullptr;
     GoStatusFn status = nullptr;
     GoReplaceTunFdFn replaceTunFd = nullptr;
+    GoSetExitNodeFn setExitNode = nullptr;
     GoStopFn stop = nullptr;
     GoFreeFn freeValue = nullptr;
     std::string error;
@@ -49,10 +51,12 @@ GoApi &GetGoApi() {
     api.start = reinterpret_cast<GoStartFn>(dlsym(api.handle, "HosTailscaleStart"));
     api.status = reinterpret_cast<GoStatusFn>(dlsym(api.handle, "HosTailscaleStatus"));
     api.replaceTunFd = reinterpret_cast<GoReplaceTunFdFn>(dlsym(api.handle, "HosTailscaleReplaceTunFd"));
+    api.setExitNode = reinterpret_cast<GoSetExitNodeFn>(dlsym(api.handle, "HosTailscaleSetExitNode"));
     api.stop = reinterpret_cast<GoStopFn>(dlsym(api.handle, "HosTailscaleStop"));
     api.freeValue = reinterpret_cast<GoFreeFn>(dlsym(api.handle, "HosTailscaleFree"));
     if (api.version == nullptr || api.probeTunFd == nullptr || api.start == nullptr ||
-        api.status == nullptr || api.replaceTunFd == nullptr || api.stop == nullptr || api.freeValue == nullptr) {
+        api.status == nullptr || api.replaceTunFd == nullptr || api.setExitNode == nullptr ||
+        api.stop == nullptr || api.freeValue == nullptr) {
         const char *error = dlerror();
         api.error = error == nullptr ? "missing Go bridge symbols" : error;
     }
@@ -193,6 +197,28 @@ napi_value ReplaceTailscaleTunFd(napi_env env, napi_callback_info info) {
     return result;
 }
 
+napi_value SetTailscaleExitNode(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+    std::string stableId;
+    GoApi &api = GetGoApi();
+    std::string errorText;
+    if (!api.error.empty()) {
+        errorText = api.error;
+    } else if (argc != 1 || !GetString(env, argv[0], stableId)) {
+        errorText = "invalid setTailscaleExitNode argument";
+    } else {
+        char *goError = api.setExitNode(stableId.c_str());
+        errorText = goError;
+        api.freeValue(goError);
+    }
+    napi_value result;
+    napi_create_string_utf8(env, errorText.c_str(), NAPI_AUTO_LENGTH, &result);
+    return result;
+}
+
 napi_value StopTailscale(napi_env env, napi_callback_info info) {
     GoApi &api = GetGoApi();
     if (api.error.empty()) {
@@ -211,6 +237,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"startTailscale", nullptr, StartTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getTailscaleStatus", nullptr, GetTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"replaceTailscaleTunFd", nullptr, ReplaceTailscaleTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setTailscaleExitNode", nullptr, SetTailscaleExitNode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopTailscale", nullptr, StopTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties);

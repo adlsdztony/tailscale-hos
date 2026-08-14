@@ -42,6 +42,16 @@ interface CoreStatus {
   vpn: CoreVPNStatus;
   error?: string;
   diagnostic?: string;
+  dns?: DNSStatus;
+}
+
+interface DNSStatus {
+  proxied: boolean;
+  domains: Array<string>;
+  routeCount: number;
+  appRouteCount: number;
+  conn25Enabled: boolean;
+  conn25Routes: number;
 }
 
 interface PublishedStatus {
@@ -117,6 +127,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private lastStatus: string = '';
   private lastAuthURL: string = '';
   private lastDiagnostic: string = '';
+  private lastDNSStatus: string = '';
   private appliedVpnGeneration: number = 0;
   private reconfiguringTun: boolean = false;
   private stabilizationTimer: number = -1;
@@ -193,6 +204,13 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
         status.diagnostic !== this.lastDiagnostic) {
         this.lastDiagnostic = status.diagnostic;
         hilog.info(DOMAIN, TAG, 'Core diagnostic: %{public}s', status.diagnostic);
+      }
+      if (status.dns !== undefined) {
+        const dnsStatus: string = JSON.stringify(status.dns);
+        if (dnsStatus !== this.lastDNSStatus) {
+          this.lastDNSStatus = dnsStatus;
+          hilog.info(DOMAIN, TAG, 'Core DNS status: %{public}s', dnsStatus);
+        }
       }
       this.reconfigureTunIfNeeded(status);
       this.publishStatus(status);

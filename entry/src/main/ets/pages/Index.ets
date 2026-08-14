@@ -270,7 +270,7 @@ struct Index {
           .height(11)
           .fill(this.isConnected() ? '#16A34A' : '#9CA3AF')
         Column({ space: 3 }) {
-          Text('Tailscale')
+          Text('Tailscale HOS')
             .fontSize(22)
             .fontWeight(FontWeight.Medium)
             .fontColor('#111827')

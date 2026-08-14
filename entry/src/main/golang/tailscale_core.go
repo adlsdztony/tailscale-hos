@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 
+	"tailscale.com/appc"
+	"tailscale.com/feature/buildfeatures"
+	_ "tailscale.com/feature/conn25"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
@@ -22,18 +25,21 @@ import (
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
+	"tailscale.com/types/dnstype"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/preftype"
 	"tailscale.com/wgengine"
+	"tailscale.com/wgengine/netstack"
 )
 
 type tailscaleRuntime struct {
-	backend *ipnlocal.LocalBackend
-	engine  wgengine.Engine
-	netMon  *netmon.Monitor
-	facade  *vpnFacade
-	tun     *harmonyTUN
+	backend  *ipnlocal.LocalBackend
+	engine   wgengine.Engine
+	netMon   *netmon.Monitor
+	facade   *vpnFacade
+	tun      *harmonyTUN
+	netstack *netstack.Impl
 }
 
 type statusResponse struct {
@@ -47,6 +53,16 @@ type statusResponse struct {
 	VPN          vpnSnapshot       `json:"vpn"`
 	Error        string            `json:"error,omitempty"`
 	Diagnostic   string            `json:"diagnostic,omitempty"`
+	DNS          dnsStatusResponse `json:"dns"`
+}
+
+type dnsStatusResponse struct {
+	Proxied       bool     `json:"proxied"`
+	Domains       []string `json:"domains"`
+	RouteCount    int      `json:"routeCount"`
+	AppRouteCount int      `json:"appRouteCount"`
+	Conn25Enabled bool     `json:"conn25Enabled"`
+	Conn25Routes  int      `json:"conn25Routes"`
 }
 
 type machineResponse struct {
@@ -142,17 +158,43 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		return fmt.Errorf("start userspace engine: %w", err)
 	}
 	sys.Set(engine)
+	netstackImpl, err := netstack.Create(
+		logf,
+		sys.Tun.Get(),
+		engine,
+		sys.MagicSock.Get(),
+		dialer,
+		sys.DNSManager.Get(),
+		sys.ProxyMapper(),
+	)
+	if err != nil {
+		engine.Close()
+		netMon.Close()
+		return fmt.Errorf("create Tailscale netstack: %w", err)
+	}
+	sys.Set(netstackImpl)
+	netstackImpl.ProcessLocalIPs = false
+	netstackImpl.ProcessSubnets = true
+	sys.NetstackRouter.Set(true)
 	if wrappedTun, ok := sys.Tun.GetOK(); ok {
 		wrappedTun.Start()
 	}
 
 	backend, err := ipnlocal.NewLocalBackend(logf, logid.PublicID{}, sys, 0)
 	if err != nil {
+		netstackImpl.Close()
 		engine.Close()
 		netMon.Close()
 		return fmt.Errorf("start local backend: %w", err)
 	}
 	backend.SetVarRoot(stateDir)
+	if err := netstackImpl.Start(backend); err != nil {
+		backend.Shutdown()
+		netstackImpl.Close()
+		engine.Close()
+		netMon.Close()
+		return fmt.Errorf("start Tailscale netstack: %w", err)
+	}
 
 	prefs := ipn.NewPrefs()
 	prefs.WantRunning = true
@@ -162,17 +204,19 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 	prefs.AutoUpdate.Check = false
 	if err := backend.Start(ipn.Options{UpdatePrefs: prefs, AuthKey: authKey}); err != nil {
 		backend.Shutdown()
+		netstackImpl.Close()
 		engine.Close()
 		netMon.Close()
 		return fmt.Errorf("start Tailscale backend: %w", err)
 	}
 
 	coreState.runtime = &tailscaleRuntime{
-		backend: backend,
-		engine:  engine,
-		netMon:  netMon,
-		facade:  facade,
-		tun:     tunDev,
+		backend:  backend,
+		engine:   engine,
+		netMon:   netMon,
+		facade:   facade,
+		tun:      tunDev,
+		netstack: netstackImpl,
 	}
 	keepTun = true
 	coreState.lastErr = ""
@@ -250,12 +294,45 @@ func tailscaleStatusJSON() string {
 			return strings.ToLower(response.Machines[i].Name) < strings.ToLower(response.Machines[j].Name)
 		})
 		response.VPN = coreState.runtime.facade.Snapshot()
+		response.DNS = dnsStatus(coreState.runtime.backend)
 	}
 	data, err := json.Marshal(response)
 	if err != nil {
 		return `{"backendState":"Error","error":"failed to encode status"}`
 	}
 	return string(data)
+}
+
+func dnsStatus(backend *ipnlocal.LocalBackend) dnsStatusResponse {
+	response := dnsStatusResponse{
+		Domains:       []string{},
+		Conn25Enabled: buildfeatures.HasConn25,
+	}
+	nm := backend.NetMapNoPeers()
+	if nm == nil {
+		return response
+	}
+	response.Proxied = nm.DNS.Proxied
+	response.Domains = append(response.Domains, nm.DNS.Domains...)
+	response.RouteCount = len(nm.DNS.Routes)
+	for _, resolvers := range nm.DNS.Routes {
+		if isAppResolverSet(resolvers) {
+			response.AppRouteCount++
+		}
+	}
+	conn25Routes := appc.AppDNSRoutes(nm.HasCap, nm.SelfNode)
+	response.Conn25Routes = len(conn25Routes)
+	return response
+}
+
+func isAppResolverSet(resolvers []*dnstype.Resolver) bool {
+	for _, resolver := range resolvers {
+		if resolver != nil && (strings.HasPrefix(resolver.Addr, "http://") ||
+			strings.HasPrefix(resolver.Addr, appc.DNSAddrScheme+":")) {
+			return true
+		}
+	}
+	return false
 }
 
 func machineStatus(peer *ipnstate.PeerStatus, self bool) machineResponse {
@@ -317,6 +394,7 @@ func stopTailscale() {
 		return
 	}
 	runtime.backend.Shutdown()
+	runtime.netstack.Close()
 	runtime.engine.Close()
 	runtime.netMon.Close()
 }

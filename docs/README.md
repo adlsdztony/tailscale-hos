@@ -12,9 +12,11 @@ sync with behavior-changing code changes.
    underlay bypass, route publication, MagicDNS, Apps, and exit nodes.
 3. [Go core and native bridge](go-core.md) explains the C ABI, N-API bridge,
    upstream Tailscale components, Go build overlay, and fd ownership.
-4. [Build, deployment, and release](build-and-release.md) contains reproducible
+4. [Patched Go 1.26.6 toolchain](patched-go-toolchain.md) provides the complete
+   download, patch, bootstrap, cross-build, and verification procedure.
+5. [Build, deployment, and release](build-and-release.md) contains reproducible
    commands and signing/release constraints.
-5. [Maintenance and troubleshooting](maintenance.md) lists invariants, log tags,
+6. [Maintenance and troubleshooting](maintenance.md) lists invariants, log tags,
    failure signatures, and the regression test matrix.
 
 ## Source of truth

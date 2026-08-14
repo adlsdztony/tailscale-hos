@@ -4,6 +4,7 @@
 /.idea
 **/build
 /.hvigor
+/entry/libs/arm64-v8a/libtailscale_go.so
 .cxx
 /.clangd
 /.clang-format

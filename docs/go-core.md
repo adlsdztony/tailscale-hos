@@ -100,9 +100,10 @@ library was not safe to load on the tested HarmonyOS runtime. The working
 toolchain includes OpenHarmony TLSDESC handling, stack-pointer preservation
 around TLS descriptors, and musl `c-shared` loader initialization changes.
 
-Use `build.ps1 -GoCommand <patched-go.exe>`. Until those changes are upstreamed
-or vendored reproducibly, keep the tested prebuilt ARM64 shared library in the
-repository and treat Go core rebuilds as a release-critical change.
+Use `build.ps1 -GoCommand <patched-go.exe>`. The repository intentionally
+excludes the compiled ARM64 shared library. The full reproducible process and
+the exact patch are documented in [patched-go-toolchain.md](patched-go-toolchain.md).
+Treat patch, Go core, dependency, or toolchain changes as release-critical.
 
 ## Security and logging
 

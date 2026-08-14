@@ -7,7 +7,7 @@
 - Physical HarmonyOS PC/2in1 in developer mode
 - ARM64 (`arm64-v8a`)
 - Sibling upstream `tailscale/` checkout
-- HarmonyOS-compatible patched Go 1.26.6 when rebuilding the Go core
+- HarmonyOS-compatible patched Go 1.26.6
 
 ## Workspace layout
 
@@ -30,10 +30,11 @@ to devices registered in its profile. Production distribution requires a
 separate production certificate/profile and should not reuse the beta signing
 material.
 
-## Rebuild the Go library
+## Build the Go library
 
-Only required after changes under `entry/src/main/golang`, changes to the Go
-overlay, a Tailscale update, or a Go toolchain update:
+A clean checkout does not contain `libtailscale_go.so`. First build the patched
+toolchain by following [patched-go-toolchain.md](patched-go-toolchain.md), then
+build the library:
 
 ```powershell
 $env:GOCACHE = 'C:\path\to\dedicated\go-build-cache'
@@ -49,8 +50,8 @@ entry/libs/arm64-v8a/libtailscale_go.h
 ```
 
 The Go binary embeds VCS metadata, so a rebuild with unchanged Go sources can
-still change its hash after a Git commit. Commit the binary only when the Go
-core, dependency set, overlay, or toolchain behavior actually changed.
+still change its hash after a Git commit. The `.so` is ignored and must never be
+committed; GitHub Releases distribute the packaged HAP instead.
 
 ## Build the HAP
 

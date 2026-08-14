@@ -45,12 +45,13 @@ Requirements:
 - HarmonyOS SDK / Native SDK API 26
 - ARM64 target
 - A sibling checkout of the upstream `tailscale` repository
-- A HarmonyOS-compatible patched Go 1.26.6 toolchain for rebuilding the Go
-  shared library
+- A HarmonyOS-compatible patched Go 1.26.6 toolchain for building the Go shared
+  library
 
-The repository includes the tested ARM64 `libtailscale_go.so`. Rebuilding that
-library currently requires Go runtime/linker compatibility changes for
-OpenHarmony musl and TLSDESC that have not yet been upstreamed.
+The repository does not include a prebuilt `libtailscale_go.so`. Apply
+[`patches/go1.26.6-ohos.patch`](patches/go1.26.6-ohos.patch) to the official Go
+1.26.6 source, build the patched toolchain, and then build the shared library.
+See the complete [patched Go toolchain guide](docs/patched-go-toolchain.md).
 
 Configure application signing locally in DevEco Studio. Machine-specific
 certificates, profiles, paths, and passwords must not be committed.
@@ -74,6 +75,7 @@ Maintainer documentation is organized under [`docs/`](docs/README.md):
 - [System architecture](docs/architecture.md)
 - [HarmonyOS VPN, routing, and DNS](docs/vpn-and-routing.md)
 - [Go core and native bridge](docs/go-core.md)
+- [Patched Go 1.26.6 toolchain](docs/patched-go-toolchain.md)
 - [Build, deployment, and release](docs/build-and-release.md)
 - [Maintenance and troubleshooting](docs/maintenance.md)
 

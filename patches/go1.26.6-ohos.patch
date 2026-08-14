@@ -1,0 +1,841 @@
+diff --git a/src/cmd/asm/internal/flags/flags.go b/src/cmd/asm/internal/flags/flags.go
+index 19aa65630f234867bc09156403aa292f54216a8c..51bfe559107a24959abda9b3eaf06da044fc5879 100644
+--- a/src/cmd/asm/internal/flags/flags.go
++++ b/src/cmd/asm/internal/flags/flags.go
+@@ -26,6 +26,7 @@ var (
+ 	SymABIs    = flag.Bool("gensymabis", false, "write symbol ABI information to output file, don't assemble")
+ 	Importpath = flag.String("p", obj.UnlinkablePkg, "set expected package import to path")
+ 	Spectre    = flag.String("spectre", "", "enable spectre mitigations in `list` (all, ret)")
++	Tls        = flag.String("tls", "", "specifies tls model to use from `list` (LE, IE, GD)")
+ )
+ 
+ var DebugFlags struct {
+diff --git a/src/cmd/asm/main.go b/src/cmd/asm/main.go
+index 25cf307140fe7541c4ed9b312b2b9e4fabb84140..64788494a23ba872c13b09696c439af3edb5fd2f 100644
+--- a/src/cmd/asm/main.go
++++ b/src/cmd/asm/main.go
+@@ -63,6 +63,19 @@ func main() {
+ 	case "all", "ret":
+ 		ctxt.Retpoline = true
+ 	}
++	switch *flags.Tls {
++	default:
++		log.Printf("unknown tls model requested: -tls=%s (expected GD, IE or LE)", *flags.Tls)
++		os.Exit(2)
++	case "":
++		// nothing
++	case "GD", "IE", "LE":
++		if GOARCH != "arm64" {
++			log.Printf("explicit tls mode; (-tls) is currently only supported for arm64")
++			os.Exit(2)
++		}
++		ctxt.Tls = *flags.Tls
++	}
+ 
+ 	ctxt.Bso = bufio.NewWriter(os.Stdout)
+ 	defer ctxt.Bso.Flush()
+diff --git a/src/cmd/go/internal/work/init.go b/src/cmd/go/internal/work/init.go
+index 964d6e8363a95152b59b0f6e02f87d4f0ea894dd..7e1489ecf5ef7d8e5779e6e8dede82fc38d69f72 100644
+--- a/src/cmd/go/internal/work/init.go
++++ b/src/cmd/go/internal/work/init.go
+@@ -215,6 +215,7 @@ func instrumentInit() {
+ func buildModeInit() {
+ 	gccgo := cfg.BuildToolchainName == "gccgo"
+ 	var codegenArg string
++	var tlsModel string
+ 
+ 	// Configure the build mode first, then verify that it is supported.
+ 	// That way, if the flag is completely bogus we will prefer to error out with
+@@ -252,6 +253,9 @@ func buildModeInit() {
+ 			switch cfg.Goos {
+ 			case "linux", "android", "freebsd":
+ 				codegenArg = "-shared"
++				if cfg.Goarch == "arm64" {
++					tlsModel = "GD"
++				}
+ 			case "windows":
+ 				// Do not add usual .exe suffix to the .dll file.
+ 				cfg.ExeSuffix = ""
+@@ -347,6 +351,9 @@ func buildModeInit() {
+ 			cfg.BuildContext.InstallSuffix += codegenArg[1:]
+ 		}
+ 	}
++	if tlsModel != "" {
++		forcedAsmflags = append(forcedAsmflags, "-tls="+tlsModel, "-D=TLS_"+tlsModel)
++	}
+ 
+ 	switch cfg.BuildMod {
+ 	case "":
+diff --git a/src/cmd/internal/obj/arm64/a.out.go b/src/cmd/internal/obj/arm64/a.out.go
+index 814dba2c100b30232836837e7ca7772089e17e49..345a2ae0d00d0b9f2bca7d3385d0be7706402eb9 100644
+--- a/src/cmd/internal/obj/arm64/a.out.go
++++ b/src/cmd/internal/obj/arm64/a.out.go
+@@ -473,6 +473,11 @@ const (
+ 	// offset from the thread local base.
+ 	C_TLS_IE
+ 
++	// TLS "var" in general dynamic mode: does not assume that module number
++	// or variable offset is known at link time, will be lowered to instructions
++	// sequence ending with a call which the dynamic linker will fix up.
++	C_TLS_GD
++
+ 	C_ROFF // register offset (including register extended)
+ 
+ 	C_GOK
+diff --git a/src/cmd/internal/obj/arm64/asm7.go b/src/cmd/internal/obj/arm64/asm7.go
+index 7addf0ddadf28a6ae35d2635366ad4b36d5cc224..3900c2a15461b991f22914909373a8749cade549 100644
+--- a/src/cmd/internal/obj/arm64/asm7.go
++++ b/src/cmd/internal/obj/arm64/asm7.go
+@@ -480,6 +480,7 @@ var optab = []Optab{
+ 	{AMOVD, C_GOTADDR, C_NONE, C_NONE, C_ZREG, C_NONE, 71, 8, 0, 0, 0},
+ 	{AMOVD, C_TLS_LE, C_NONE, C_NONE, C_ZREG, C_NONE, 69, 4, 0, 0, 0},
+ 	{AMOVD, C_TLS_IE, C_NONE, C_NONE, C_ZREG, C_NONE, 70, 8, 0, 0, 0},
++	{AMOVD, C_TLS_GD, C_NONE, C_NONE, C_ZREG, C_NONE, 109, 16, 0, 0, 0},
+ 
+ 	{AFMOVS, C_FREG, C_NONE, C_NONE, C_ADDR, C_NONE, 64, 12, 0, 0, 0},
+ 	{AFMOVS, C_ADDR, C_NONE, C_NONE, C_FREG, C_NONE, 65, 12, 0, 0, 0},
+@@ -2088,10 +2089,22 @@ func (c *ctxt7) aclass(a *obj.Addr) int {
+ 			c.instoffset = a.Offset
+ 			if a.Sym != nil { // use relocation
+ 				if a.Sym.Type == objabi.STLSBSS {
+-					if c.ctxt.Flag_shared {
++					switch c.ctxt.Tls {
++					default:
++						c.ctxt.Diag("%v: unknown tls model requested: %s (expected GD, IE or LE)", a, c.ctxt.Tls)
++						fallthrough
++					case "":
++						if c.ctxt.Flag_shared {
++							return C_TLS_IE
++						} else {
++							return C_TLS_LE
++						}
++					case "IE":
+ 						return C_TLS_IE
+-					} else {
++					case "LE":
+ 						return C_TLS_LE
++					case "GD":
++						return C_TLS_GD
+ 					}
+ 				}
+ 				return C_ADDR
+@@ -4679,6 +4692,25 @@ func (c *ctxt7) asmout(p *obj.Prog, out []uint32) (count int) {
+ 			c.ctxt.Diag("invalid offset on MOVW $tlsvar")
+ 		}
+ 
++	case 109: /* GD model movd $tlsvar, reg -> adrp reg, #0; ldr REGTMP, [reg, #0]; add reg, reg, #0; blr REGTMP + relocs */
++		o1 = ADR(1, 0, uint32(p.To.Reg))
++		o2 = c.olsr12u(p, c.opldr(p, AMOVD), 0, p.To.Reg, REGTMP)
++		o3 = c.opirr(p, AADD)
++		o4 = c.opbrr(p, ABL)
++		o4 |= uint32((REGTMP)&31) << 5
++		c.cursym.AddRel(c.ctxt, obj.Reloc{
++			Type: objabi.R_ARM64_TLS_GD,
++			Off:  int32(c.pc),
++			Siz:  8,
++			Sym:  p.From.Sym,
++		})
++		if p.From.Offset != 0 {
++			c.ctxt.Diag("invalid offset on MOVW $tlsvar")
++		}
++		if p.To.Reg != REG_R0 {
++			c.ctxt.Diag("expected R0 output on MOVW $tlsvar")
++		}
++
+ 	case 71: /* movd sym@GOT, reg -> adrp REGTMP, #0; ldr reg, [REGTMP, #0] + relocs */
+ 		o1 = ADR(1, 0, REGTMP)
+ 		o2 = c.olsr12u(p, c.opldr(p, AMOVD), 0, REGTMP, p.To.Reg)
+diff --git a/src/cmd/internal/obj/link.go b/src/cmd/internal/obj/link.go
+index c70c1d94384545ec2917d504852adb0fa2177de7..0b15e0fd4750994abb64e6b5ba379a2bf923eed1 100644
+--- a/src/cmd/internal/obj/link.go
++++ b/src/cmd/internal/obj/link.go
+@@ -1168,6 +1168,7 @@ type Link struct {
+ 	Retpoline            bool   // emit use of retpoline stubs for indirect jmp/call
+ 	Flag_maymorestack    string // If not "", call this function before stack checks
+ 	Bso                  *bufio.Writer
++	Tls                  string // If not "", specifies TLS model to use: "LE", "IE", or "GD"
+ 	Pathname             string
+ 	Pkgpath              string           // the current package's import path
+ 	hashmu               sync.Mutex       // protects hash, funchash
+diff --git a/src/cmd/internal/objabi/reloctype.go b/src/cmd/internal/objabi/reloctype.go
+index aef890049c0afeafa740f4892084fc95da643d19..e12c92f83a553cdb34d14bbd0c5cdd253cf137d1 100644
+--- a/src/cmd/internal/objabi/reloctype.go
++++ b/src/cmd/internal/objabi/reloctype.go
+@@ -137,6 +137,14 @@ const (
+ 	// referenced (thread local) symbol from the GOT.
+ 	R_ARM64_TLS_IE
+ 
++	// Relocates an ADRP; LD64; ADD; BLR instruction sequence:
++	// - ADRP gets part of the address of the GOT entry for thread-local variable
++	// - LD64 loads the stub address from the GOT entry
++	// - ADD is part of address calculation for the GOT entry to pass as argument
++	// - BLR calls the stub passing the calculated address.
++	// The stub returns the variable offset from the thread pointer in R0.
++	R_ARM64_TLS_GD
++
+ 	// R_ARM64_GOTPCREL relocates an adrp, ld64 pair to compute the address of the GOT
+ 	// slot of the referenced symbol.
+ 	R_ARM64_GOTPCREL
+diff --git a/src/cmd/internal/objabi/reloctype_string.go b/src/cmd/internal/objabi/reloctype_string.go
+index 9137baeb9653ccf4349a0c006347eb896460accd..4b035fc4678ffbc4d5b1fd6e1814d5ce6b18b7de 100644
+--- a/src/cmd/internal/objabi/reloctype_string.go
++++ b/src/cmd/internal/objabi/reloctype_string.go
+@@ -1,4 +1,4 @@
+-// Code generated by "stringer -type=RelocType"; DO NOT EDIT.
++// Code generated by "stringer -type=RelocType reloctype.go"; DO NOT EDIT.
+ 
+ package objabi
+ 
+@@ -41,86 +41,87 @@ func _() {
+ 	_ = x[R_DWARFSECREF-31]
+ 	_ = x[R_ARM64_TLS_LE-32]
+ 	_ = x[R_ARM64_TLS_IE-33]
+-	_ = x[R_ARM64_GOTPCREL-34]
+-	_ = x[R_ARM64_GOT-35]
+-	_ = x[R_ARM64_PCREL-36]
+-	_ = x[R_ARM64_PCREL_LDST8-37]
+-	_ = x[R_ARM64_PCREL_LDST16-38]
+-	_ = x[R_ARM64_PCREL_LDST32-39]
+-	_ = x[R_ARM64_PCREL_LDST64-40]
+-	_ = x[R_ARM64_LDST8-41]
+-	_ = x[R_ARM64_LDST16-42]
+-	_ = x[R_ARM64_LDST32-43]
+-	_ = x[R_ARM64_LDST64-44]
+-	_ = x[R_ARM64_LDST128-45]
+-	_ = x[R_POWER_TLS_LE-46]
+-	_ = x[R_POWER_TLS_IE-47]
+-	_ = x[R_POWER_TLS-48]
+-	_ = x[R_POWER_TLS_IE_PCREL34-49]
+-	_ = x[R_POWER_TLS_LE_TPREL34-50]
+-	_ = x[R_ADDRPOWER_DS-51]
+-	_ = x[R_ADDRPOWER_GOT-52]
+-	_ = x[R_ADDRPOWER_GOT_PCREL34-53]
+-	_ = x[R_ADDRPOWER_PCREL-54]
+-	_ = x[R_ADDRPOWER_TOCREL-55]
+-	_ = x[R_ADDRPOWER_TOCREL_DS-56]
+-	_ = x[R_ADDRPOWER_D34-57]
+-	_ = x[R_ADDRPOWER_PCREL34-58]
+-	_ = x[R_RISCV_JAL-59]
+-	_ = x[R_RISCV_JAL_TRAMP-60]
+-	_ = x[R_RISCV_CALL-61]
+-	_ = x[R_RISCV_PCREL_ITYPE-62]
+-	_ = x[R_RISCV_PCREL_STYPE-63]
+-	_ = x[R_RISCV_TLS_IE-64]
+-	_ = x[R_RISCV_TLS_LE-65]
+-	_ = x[R_RISCV_GOT_HI20-66]
+-	_ = x[R_RISCV_GOT_PCREL_ITYPE-67]
+-	_ = x[R_RISCV_PCREL_HI20-68]
+-	_ = x[R_RISCV_PCREL_LO12_I-69]
+-	_ = x[R_RISCV_PCREL_LO12_S-70]
+-	_ = x[R_RISCV_BRANCH-71]
+-	_ = x[R_RISCV_ADD32-72]
+-	_ = x[R_RISCV_SUB32-73]
+-	_ = x[R_RISCV_RVC_BRANCH-74]
+-	_ = x[R_RISCV_RVC_JUMP-75]
+-	_ = x[R_PCRELDBL-76]
+-	_ = x[R_LOONG64_ADDR_HI-77]
+-	_ = x[R_LOONG64_ADDR_LO-78]
+-	_ = x[R_LOONG64_ADDR_PCREL20_S2-79]
+-	_ = x[R_LOONG64_TLS_LE_HI-80]
+-	_ = x[R_LOONG64_TLS_LE_LO-81]
+-	_ = x[R_CALLLOONG64-82]
+-	_ = x[R_LOONG64_CALL36-83]
+-	_ = x[R_LOONG64_TLS_IE_HI-84]
+-	_ = x[R_LOONG64_TLS_IE_LO-85]
+-	_ = x[R_LOONG64_GOT_HI-86]
+-	_ = x[R_LOONG64_GOT_LO-87]
+-	_ = x[R_LOONG64_ADD64-88]
+-	_ = x[R_LOONG64_SUB64-89]
+-	_ = x[R_JMP16LOONG64-90]
+-	_ = x[R_JMP21LOONG64-91]
+-	_ = x[R_JMPLOONG64-92]
+-	_ = x[R_ADDRMIPSU-93]
+-	_ = x[R_ADDRMIPSTLS-94]
+-	_ = x[R_ADDRCUOFF-95]
+-	_ = x[R_WASMIMPORT-96]
+-	_ = x[R_XCOFFREF-97]
+-	_ = x[R_PEIMAGEOFF-98]
+-	_ = x[R_INITORDER-99]
+-	_ = x[R_DWTXTADDR_U1-100]
+-	_ = x[R_DWTXTADDR_U2-101]
+-	_ = x[R_DWTXTADDR_U3-102]
+-	_ = x[R_DWTXTADDR_U4-103]
++	_ = x[R_ARM64_TLS_GD-34]
++	_ = x[R_ARM64_GOTPCREL-35]
++	_ = x[R_ARM64_GOT-36]
++	_ = x[R_ARM64_PCREL-37]
++	_ = x[R_ARM64_PCREL_LDST8-38]
++	_ = x[R_ARM64_PCREL_LDST16-39]
++	_ = x[R_ARM64_PCREL_LDST32-40]
++	_ = x[R_ARM64_PCREL_LDST64-41]
++	_ = x[R_ARM64_LDST8-42]
++	_ = x[R_ARM64_LDST16-43]
++	_ = x[R_ARM64_LDST32-44]
++	_ = x[R_ARM64_LDST64-45]
++	_ = x[R_ARM64_LDST128-46]
++	_ = x[R_POWER_TLS_LE-47]
++	_ = x[R_POWER_TLS_IE-48]
++	_ = x[R_POWER_TLS-49]
++	_ = x[R_POWER_TLS_IE_PCREL34-50]
++	_ = x[R_POWER_TLS_LE_TPREL34-51]
++	_ = x[R_ADDRPOWER_DS-52]
++	_ = x[R_ADDRPOWER_GOT-53]
++	_ = x[R_ADDRPOWER_GOT_PCREL34-54]
++	_ = x[R_ADDRPOWER_PCREL-55]
++	_ = x[R_ADDRPOWER_TOCREL-56]
++	_ = x[R_ADDRPOWER_TOCREL_DS-57]
++	_ = x[R_ADDRPOWER_D34-58]
++	_ = x[R_ADDRPOWER_PCREL34-59]
++	_ = x[R_RISCV_JAL-60]
++	_ = x[R_RISCV_JAL_TRAMP-61]
++	_ = x[R_RISCV_CALL-62]
++	_ = x[R_RISCV_PCREL_ITYPE-63]
++	_ = x[R_RISCV_PCREL_STYPE-64]
++	_ = x[R_RISCV_TLS_IE-65]
++	_ = x[R_RISCV_TLS_LE-66]
++	_ = x[R_RISCV_GOT_HI20-67]
++	_ = x[R_RISCV_GOT_PCREL_ITYPE-68]
++	_ = x[R_RISCV_PCREL_HI20-69]
++	_ = x[R_RISCV_PCREL_LO12_I-70]
++	_ = x[R_RISCV_PCREL_LO12_S-71]
++	_ = x[R_RISCV_BRANCH-72]
++	_ = x[R_RISCV_ADD32-73]
++	_ = x[R_RISCV_SUB32-74]
++	_ = x[R_RISCV_RVC_BRANCH-75]
++	_ = x[R_RISCV_RVC_JUMP-76]
++	_ = x[R_PCRELDBL-77]
++	_ = x[R_LOONG64_ADDR_HI-78]
++	_ = x[R_LOONG64_ADDR_LO-79]
++	_ = x[R_LOONG64_ADDR_PCREL20_S2-80]
++	_ = x[R_LOONG64_TLS_LE_HI-81]
++	_ = x[R_LOONG64_TLS_LE_LO-82]
++	_ = x[R_CALLLOONG64-83]
++	_ = x[R_LOONG64_CALL36-84]
++	_ = x[R_LOONG64_TLS_IE_HI-85]
++	_ = x[R_LOONG64_TLS_IE_LO-86]
++	_ = x[R_LOONG64_GOT_HI-87]
++	_ = x[R_LOONG64_GOT_LO-88]
++	_ = x[R_LOONG64_ADD64-89]
++	_ = x[R_LOONG64_SUB64-90]
++	_ = x[R_JMP16LOONG64-91]
++	_ = x[R_JMP21LOONG64-92]
++	_ = x[R_JMPLOONG64-93]
++	_ = x[R_ADDRMIPSU-94]
++	_ = x[R_ADDRMIPSTLS-95]
++	_ = x[R_ADDRCUOFF-96]
++	_ = x[R_WASMIMPORT-97]
++	_ = x[R_XCOFFREF-98]
++	_ = x[R_PEIMAGEOFF-99]
++	_ = x[R_INITORDER-100]
++	_ = x[R_DWTXTADDR_U1-101]
++	_ = x[R_DWTXTADDR_U2-102]
++	_ = x[R_DWTXTADDR_U3-103]
++	_ = x[R_DWTXTADDR_U4-104]
+ }
+ 
+-const _RelocType_name = "R_ADDRR_ADDRPOWERR_ADDRARM64R_ADDRMIPSR_ADDROFFR_SIZER_CALLR_CALLARMR_CALLARM64R_CALLINDR_CALLPOWERR_CALLMIPSR_CONSTR_PCRELR_TLS_LER_TLS_IER_GOTOFFR_PLT0R_PLT1R_PLT2R_USEFIELDR_USETYPER_USEIFACER_USEIFACEMETHODR_USENAMEDMETHODR_METHODOFFR_KEEPR_POWER_TOCR_GOTPCRELR_JMPMIPSR_DWARFSECREFR_ARM64_TLS_LER_ARM64_TLS_IER_ARM64_GOTPCRELR_ARM64_GOTR_ARM64_PCRELR_ARM64_PCREL_LDST8R_ARM64_PCREL_LDST16R_ARM64_PCREL_LDST32R_ARM64_PCREL_LDST64R_ARM64_LDST8R_ARM64_LDST16R_ARM64_LDST32R_ARM64_LDST64R_ARM64_LDST128R_POWER_TLS_LER_POWER_TLS_IER_POWER_TLSR_POWER_TLS_IE_PCREL34R_POWER_TLS_LE_TPREL34R_ADDRPOWER_DSR_ADDRPOWER_GOTR_ADDRPOWER_GOT_PCREL34R_ADDRPOWER_PCRELR_ADDRPOWER_TOCRELR_ADDRPOWER_TOCREL_DSR_ADDRPOWER_D34R_ADDRPOWER_PCREL34R_RISCV_JALR_RISCV_JAL_TRAMPR_RISCV_CALLR_RISCV_PCREL_ITYPER_RISCV_PCREL_STYPER_RISCV_TLS_IER_RISCV_TLS_LER_RISCV_GOT_HI20R_RISCV_GOT_PCREL_ITYPER_RISCV_PCREL_HI20R_RISCV_PCREL_LO12_IR_RISCV_PCREL_LO12_SR_RISCV_BRANCHR_RISCV_ADD32R_RISCV_SUB32R_RISCV_RVC_BRANCHR_RISCV_RVC_JUMPR_PCRELDBLR_LOONG64_ADDR_HIR_LOONG64_ADDR_LOR_LOONG64_ADDR_PCREL20_S2R_LOONG64_TLS_LE_HIR_LOONG64_TLS_LE_LOR_CALLLOONG64R_LOONG64_CALL36R_LOONG64_TLS_IE_HIR_LOONG64_TLS_IE_LOR_LOONG64_GOT_HIR_LOONG64_GOT_LOR_LOONG64_ADD64R_LOONG64_SUB64R_JMP16LOONG64R_JMP21LOONG64R_JMPLOONG64R_ADDRMIPSUR_ADDRMIPSTLSR_ADDRCUOFFR_WASMIMPORTR_XCOFFREFR_PEIMAGEOFFR_INITORDERR_DWTXTADDR_U1R_DWTXTADDR_U2R_DWTXTADDR_U3R_DWTXTADDR_U4"
++const _RelocType_name = "R_ADDRR_ADDRPOWERR_ADDRARM64R_ADDRMIPSR_ADDROFFR_SIZER_CALLR_CALLARMR_CALLARM64R_CALLINDR_CALLPOWERR_CALLMIPSR_CONSTR_PCRELR_TLS_LER_TLS_IER_GOTOFFR_PLT0R_PLT1R_PLT2R_USEFIELDR_USETYPER_USEIFACER_USEIFACEMETHODR_USENAMEDMETHODR_METHODOFFR_KEEPR_POWER_TOCR_GOTPCRELR_JMPMIPSR_DWARFSECREFR_ARM64_TLS_LER_ARM64_TLS_IER_ARM64_TLS_GDR_ARM64_GOTPCRELR_ARM64_GOTR_ARM64_PCRELR_ARM64_PCREL_LDST8R_ARM64_PCREL_LDST16R_ARM64_PCREL_LDST32R_ARM64_PCREL_LDST64R_ARM64_LDST8R_ARM64_LDST16R_ARM64_LDST32R_ARM64_LDST64R_ARM64_LDST128R_POWER_TLS_LER_POWER_TLS_IER_POWER_TLSR_POWER_TLS_IE_PCREL34R_POWER_TLS_LE_TPREL34R_ADDRPOWER_DSR_ADDRPOWER_GOTR_ADDRPOWER_GOT_PCREL34R_ADDRPOWER_PCRELR_ADDRPOWER_TOCRELR_ADDRPOWER_TOCREL_DSR_ADDRPOWER_D34R_ADDRPOWER_PCREL34R_RISCV_JALR_RISCV_JAL_TRAMPR_RISCV_CALLR_RISCV_PCREL_ITYPER_RISCV_PCREL_STYPER_RISCV_TLS_IER_RISCV_TLS_LER_RISCV_GOT_HI20R_RISCV_GOT_PCREL_ITYPER_RISCV_PCREL_HI20R_RISCV_PCREL_LO12_IR_RISCV_PCREL_LO12_SR_RISCV_BRANCHR_RISCV_ADD32R_RISCV_SUB32R_RISCV_RVC_BRANCHR_RISCV_RVC_JUMPR_PCRELDBLR_LOONG64_ADDR_HIR_LOONG64_ADDR_LOR_LOONG64_ADDR_PCREL20_S2R_LOONG64_TLS_LE_HIR_LOONG64_TLS_LE_LOR_CALLLOONG64R_LOONG64_CALL36R_LOONG64_TLS_IE_HIR_LOONG64_TLS_IE_LOR_LOONG64_GOT_HIR_LOONG64_GOT_LOR_LOONG64_ADD64R_LOONG64_SUB64R_JMP16LOONG64R_JMP21LOONG64R_JMPLOONG64R_ADDRMIPSUR_ADDRMIPSTLSR_ADDRCUOFFR_WASMIMPORTR_XCOFFREFR_PEIMAGEOFFR_INITORDERR_DWTXTADDR_U1R_DWTXTADDR_U2R_DWTXTADDR_U3R_DWTXTADDR_U4"
+ 
+-var _RelocType_index = [...]uint16{0, 6, 17, 28, 38, 47, 53, 59, 68, 79, 88, 99, 109, 116, 123, 131, 139, 147, 153, 159, 165, 175, 184, 194, 210, 226, 237, 243, 254, 264, 273, 286, 300, 314, 330, 341, 354, 373, 393, 413, 433, 446, 460, 474, 488, 503, 517, 531, 542, 564, 586, 600, 615, 638, 655, 673, 694, 709, 728, 739, 756, 768, 787, 806, 820, 834, 850, 873, 891, 911, 931, 945, 958, 971, 989, 1005, 1015, 1032, 1049, 1074, 1093, 1112, 1125, 1141, 1160, 1179, 1195, 1211, 1226, 1241, 1255, 1269, 1281, 1292, 1305, 1316, 1328, 1338, 1350, 1361, 1375, 1389, 1403, 1417}
++var _RelocType_index = [...]uint16{0, 6, 17, 28, 38, 47, 53, 59, 68, 79, 88, 99, 109, 116, 123, 131, 139, 147, 153, 159, 165, 175, 184, 194, 210, 226, 237, 243, 254, 264, 273, 286, 300, 314, 328, 344, 355, 368, 387, 407, 427, 447, 460, 474, 488, 502, 517, 531, 545, 556, 578, 600, 614, 629, 652, 669, 687, 708, 723, 742, 753, 770, 782, 801, 820, 834, 848, 864, 887, 905, 925, 945, 959, 972, 985, 1003, 1019, 1029, 1046, 1063, 1088, 1107, 1126, 1139, 1155, 1174, 1193, 1209, 1225, 1240, 1255, 1269, 1283, 1295, 1306, 1319, 1330, 1342, 1352, 1364, 1375, 1389, 1403, 1417, 1431}
+ 
+ func (i RelocType) String() string {
+-	i -= 1
+-	if i < 0 || i >= RelocType(len(_RelocType_index)-1) {
+-		return "RelocType(" + strconv.FormatInt(int64(i+1), 10) + ")"
++	idx := int(i) - 1
++	if i < 1 || idx >= len(_RelocType_index)-1 {
++		return "RelocType(" + strconv.FormatInt(int64(i), 10) + ")"
+ 	}
+-	return _RelocType_name[_RelocType_index[i]:_RelocType_index[i+1]]
++	return _RelocType_name[_RelocType_index[idx]:_RelocType_index[idx+1]]
+ }
+diff --git a/src/cmd/link/internal/arm64/asm.go b/src/cmd/link/internal/arm64/asm.go
+index 98645d1173d07a96b3ca5124070b8567e61c4424..cb92efcd14210502a4c5e01f7bfb1cc451728753 100644
+--- a/src/cmd/link/internal/arm64/asm.go
++++ b/src/cmd/link/internal/arm64/asm.go
+@@ -561,6 +561,17 @@ func elfreloc1(ctxt *ld.Link, out *ld.OutBuf, ldr *loader.Loader, s loader.Sym,
+ 		out.Write64(uint64(r.Xadd))
+ 		out.Write64(uint64(sectoff + 4))
+ 		out.Write64(uint64(elf.R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC) | uint64(elfsym)<<32)
++	case objabi.R_ARM64_TLS_GD:
++		out.Write64(uint64(elf.R_AARCH64_TLSDESC_ADR_PAGE21) | uint64(elfsym)<<32)
++		out.Write64(uint64(r.Xadd))
++		out.Write64(uint64(sectoff + 4))
++		out.Write64(uint64(elf.R_AARCH64_TLSDESC_LD64_LO12_NC) | uint64(elfsym)<<32)
++		out.Write64(uint64(r.Xadd))
++		out.Write64(uint64(sectoff + 8))
++		out.Write64(uint64(elf.R_AARCH64_TLSDESC_ADD_LO12_NC) | uint64(elfsym)<<32)
++		out.Write64(uint64(r.Xadd))
++		out.Write64(uint64(sectoff + 12))
++		out.Write64(uint64(elf.R_AARCH64_TLSDESC_CALL) | uint64(elfsym)<<32)
+ 	case objabi.R_ARM64_GOTPCREL:
+ 		out.Write64(uint64(elf.R_AARCH64_ADR_GOT_PAGE) | uint64(elfsym)<<32)
+ 		out.Write64(uint64(r.Xadd))
+@@ -871,6 +882,10 @@ func archreloc(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, r loade
+ 			nExtReloc = 2 // need two ELF relocations. see elfreloc1
+ 			return val, nExtReloc, isOk
+ 
++		case objabi.R_ARM64_TLS_GD:
++			nExtReloc = 4 // need two ELF relocations. see elfreloc1
++			return val, nExtReloc, isOk
++
+ 		case objabi.R_ADDR:
+ 			if target.IsWindows() && r.Add() != 0 {
+ 				if r.Siz() == 8 {
+@@ -989,6 +1004,9 @@ func archreloc(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, r loade
+ 			log.Fatalf("cannot handle R_ARM64_TLS_IE (sym %s) when linking internally", ldr.SymName(s))
+ 		}
+ 
++	case objabi.R_ARM64_TLS_GD:
++		log.Fatalf("cannot handle R_ARM64_TLS_GD (sym %s) when linking internally", ldr.SymName(s))
++
+ 	case objabi.R_CALLARM64:
+ 		var t int64
+ 		if ldr.SymType(rs) == sym.SDYNIMPORT {
+@@ -1131,7 +1149,8 @@ func extreloc(target *ld.Target, ldr *loader.Loader, r loader.Reloc, s loader.Sy
+ 		return rr, true
+ 	case objabi.R_CALLARM64,
+ 		objabi.R_ARM64_TLS_LE,
+-		objabi.R_ARM64_TLS_IE:
++		objabi.R_ARM64_TLS_IE,
++		objabi.R_ARM64_TLS_GD:
+ 		return ld.ExtrelocSimple(ldr, r), true
+ 	}
+ 	return loader.ExtReloc{}, false
+diff --git a/src/runtime/asm_arm64.s b/src/runtime/asm_arm64.s
+index 9916378a93a3d02ec522cfe548398ae3235ee2c5..4d16548a4b7433a5e79d21087ec5335d597e142b 100644
+--- a/src/runtime/asm_arm64.s
++++ b/src/runtime/asm_arm64.s
+@@ -121,9 +121,9 @@ TEXT runtime·rt0_go(SB),NOSPLIT|TOPFRAME,$0
+ 	// Initialize TLS.
+ 	MOVD	ZR, g // clear g, make sure it's not junk.
+ 	SUB	$32, RSP
+-	MRS_TPIDR_R0
+-	AND	$~7, R0
+-	MOVD	R0, 16(RSP)             // arg2: TLS base
++	MRS_TPIDR_R27
++	AND	$~7, R27
++	MOVD	R27, 16(RSP)             // arg2: TLS base
+ 	MOVD	$runtime·tls_g(SB), R2
+ 	MOVD	R2, 8(RSP)              // arg1: &tlsg
+ 	BL	·tlsinit(SB)
+@@ -145,8 +145,8 @@ TEXT runtime·rt0_go(SB),NOSPLIT|TOPFRAME,$0
+ 	CBZ	R12, nocgo
+ 
+ #ifdef GOOS_android
+-	MRS_TPIDR_R0			// load TLS base pointer
+-	MOVD	R0, R3			// arg 3: TLS base pointer
++	MRS_TPIDR_R27			// load TLS base pointer
++	MOVD	R27, R3			// arg 3: TLS base pointer
+ 	MOVD	$runtime·tls_g(SB), R2 	// arg 2: &tls_g
+ #else
+ 	MOVD	$0, R2		        // arg 2: not used when using platform's TLS
+diff --git a/src/runtime/cgo/callbacks_musl_linux.go b/src/runtime/cgo/callbacks_musl_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc89f340f13e2e9d29b8796d017e6a328f0a21ed
+--- /dev/null
++++ b/src/runtime/cgo/callbacks_musl_linux.go
+@@ -0,0 +1,21 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build linux
++
++package cgo
++
++import _ "unsafe"
++
++//go:cgo_import_static x_cgo_is_musl
++//go:linkname x_cgo_is_musl x_cgo_is_musl
++//go:linkname _cgo_is_musl _cgo_is_musl
++var x_cgo_is_musl byte
++var _cgo_is_musl = &x_cgo_is_musl
++
++//go:cgo_import_static x_cgo_get_environ
++//go:linkname x_cgo_get_environ x_cgo_get_environ
++//go:linkname _cgo_get_environ _cgo_get_environ
++var x_cgo_get_environ byte
++var _cgo_get_environ = &x_cgo_get_environ
+diff --git a/src/runtime/cgo/gcc_musl_linux.c b/src/runtime/cgo/gcc_musl_linux.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe12706c176e9292e423f0409e5f3872b8bc8f5d
+--- /dev/null
++++ b/src/runtime/cgo/gcc_musl_linux.c
+@@ -0,0 +1,25 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build linux
++
++#include <stddef.h>
++
++extern char **environ;
++
++int x_cgo_is_musl() {
++#if defined(__GLIBC__) || defined(__UCLIBC__)
++	return 0;
++#else
++	return 1;
++#endif
++}
++
++int x_cgo_get_environ(char ***env_ptr) {
++	if (env_ptr == NULL || environ == NULL) {
++		return -1;
++	}
++	*env_ptr = environ;
++	return 0;
++}
+diff --git a/src/runtime/os_linux.go b/src/runtime/os_linux.go
+index 0474e6c90696cbe42a762407dea7cc1b2320c1b3..14945388d795ebae28a6dab4b2a7a4c559d01a2f 100644
+--- a/src/runtime/os_linux.go
++++ b/src/runtime/os_linux.go
+@@ -237,20 +237,23 @@ var auxvreadbuf [128]uintptr
+ func sysargs(argc int32, argv **byte) {
+ 	n := argc + 1
+ 
+-	// skip over argv, envp to get to auxv
+-	for argv_index(argv, n) != nil {
+-		n++
+-	}
++	// musl does not pass argv to a library loaded with dlopen.
++	if !libmusl {
++		// skip over argv, envp to get to auxv
++		for argv_index(argv, n) != nil {
++			n++
++		}
+ 
+-	// skip NULL separator
+-	n++
++		// skip NULL separator
++		n++
+ 
+-	// now argv+n is auxv
+-	auxvp := (*[1 << 28]uintptr)(add(unsafe.Pointer(argv), uintptr(n)*goarch.PtrSize))
++		// now argv+n is auxv
++		auxvp := (*[1 << 28]uintptr)(add(unsafe.Pointer(argv), uintptr(n)*goarch.PtrSize))
+ 
+-	if pairs := sysauxv(auxvp[:]); pairs != 0 {
+-		auxv = auxvp[: pairs*2 : pairs*2]
+-		return
++		if pairs := sysauxv(auxvp[:]); pairs != 0 {
++			auxv = auxvp[: pairs*2 : pairs*2]
++			return
++		}
+ 	}
+ 	// In some situations we don't get a loader-provided
+ 	// auxv, such as when loaded as a library on Android.
+@@ -369,9 +372,19 @@ func readRandom(r []byte) int {
+ }
+ 
+ func goenvs() {
++	if libmusl {
++		goenvs_musl()
++		return
++	}
+ 	goenvs_unix()
+ }
+ 
++//go:linkname _cgo_is_musl _cgo_is_musl
++var _cgo_is_musl unsafe.Pointer
++
++//go:linkname _cgo_get_environ _cgo_get_environ
++var _cgo_get_environ unsafe.Pointer
++
+ // Called to do synchronous initialization of Go code built with
+ // -buildmode=c-archive or -buildmode=c-shared.
+ // None of the Go runtime is initialized.
+@@ -379,6 +392,10 @@ func goenvs() {
+ //go:nosplit
+ //go:nowritebarrierrec
+ func libpreinit() {
++	libmusl = asmcgocall(_cgo_is_musl, nil) == 1
++	if libmusl {
++		asmcgocall(_cgo_get_environ, unsafe.Pointer(&muslEnviron))
++	}
+ 	initsig(true)
+ }
+ 
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index 005c875cbf180198a4aa9123288b6daca27acbdd..02199b138698d37e6188dd8eff456cd277186e2e 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -798,6 +798,23 @@ func getGodebugEarly() (string, bool) {
+ 		// Similar to goenv_unix but extracts the environment value for
+ 		// GODEBUG directly.
+ 		// TODO(moehrmann): remove when general goenvs() can be called before cpuinit()
++		if libmusl {
++			if muslEnviron == nil {
++				return "", true
++			}
++			for i := int32(0); ; i++ {
++				p := argv_index(muslEnviron, i)
++				if p == nil {
++					break
++				}
++				s := unsafe.String(p, findnull(p))
++				if stringslite.HasPrefix(s, prefix) {
++					return gostringnocopy(p)[len(prefix):], true
++				}
++			}
++			return "", true
++		}
++
+ 		n := int32(0)
+ 		for argv_index(argv, argc+1+n) != nil {
+ 			n++
+diff --git a/src/runtime/race_arm64.s b/src/runtime/race_arm64.s
+index 5df650105bb4d57a52a92a3be3ddd86219040035..e28934a2572108a9f3036d565780b6c76f0cd558 100644
+--- a/src/runtime/race_arm64.s
++++ b/src/runtime/race_arm64.s
+@@ -26,20 +26,11 @@
+ 
+ // The race ctx, ThreadState *thr below, is passed in R0 and loaded in racecalladdr.
+ 
+-// Darwin may return unaligned thread pointer. Align it. (See tls_arm64.s)
+-// No-op on other OSes.
+-#ifdef TLS_darwin
+-#define TP_ALIGN	AND	$~7, R0
+-#else
+-#define TP_ALIGN
+-#endif
+-
+ // Load g from TLS. (See tls_arm64.s)
+ #define load_g \
+-	MRS_TPIDR_R0 \
+-	TP_ALIGN \
+-	MOVD    runtime·tls_g(SB), R11 \
+-	MOVD    (R0)(R11), g
++	LOAD_TLS_G_R0 \
++	LOAD_TP_R27 \
++	MOVD    (R0)(R27), g
+ 
+ // func runtime·raceread(addr uintptr)
+ // Called from instrumented code.
+diff --git a/src/runtime/runtime1.go b/src/runtime/runtime1.go
+index 965ff8ab5167d5f106ed6d153ee883c150fca4b4..9a34c4eed9cc44d92146599aeded501e165a21de 100644
+--- a/src/runtime/runtime1.go
++++ b/src/runtime/runtime1.go
+@@ -26,6 +26,9 @@ const (
+ var traceback_cache uint32 = 2 << tracebackShift
+ var traceback_env uint32
+ 
++var procCmdline = []byte("/proc/self/cmdline\x00")
++var procEnviron = []byte("/proc/self/environ\x00")
++
+ // gotraceback returns the current traceback settings.
+ //
+ // If level is 0, suppress all tracebacks.
+@@ -53,8 +56,9 @@ func gotraceback() (level int32, all, crash bool) {
+ }
+ 
+ var (
+-	argc int32
+-	argv **byte
++	argc        int32
++	argv        **byte
++	muslEnviron **byte
+ )
+ 
+ // nosplit for use in linux startup sysargs.
+@@ -74,6 +78,10 @@ func goargs() {
+ 	if GOOS == "windows" {
+ 		return
+ 	}
++	if libmusl {
++		argslice = readNullTerminatedStringsFromFile(procCmdline)
++		return
++	}
+ 	argslice = make([]string, argc)
+ 	for i := int32(0); i < argc; i++ {
+ 		argslice[i] = gostringnocopy(argv_index(argv, i))
+@@ -95,6 +103,55 @@ func goenvs_unix() {
+ 	}
+ }
+ 
++func goenvs_musl() {
++	if muslEnviron != nil {
++		n := int32(0)
++		for argv_index(muslEnviron, n) != nil {
++			n++
++		}
++		envs = make([]string, n)
++		for i := int32(0); i < n; i++ {
++			envs[i] = gostring(argv_index(muslEnviron, i))
++		}
++		return
++	}
++
++	envs = readNullTerminatedStringsFromFile(procEnviron)
++}
++
++func readNullTerminatedStringsFromFile(path []byte) []string {
++	fd := open(&path[0], 0 /* O_RDONLY */, 0)
++	if fd <= 0 {
++		return nil
++	}
++
++	var data []byte
++	var buf [1024]byte
++	for {
++		n := read(fd, noescape(unsafe.Pointer(&buf[0])), int32(len(buf)))
++		if n <= 0 {
++			break
++		}
++		data = append(data, buf[:n]...)
++	}
++	closefd(fd)
++
++	var result = make([]string, 0, 8)
++	start := 0
++	for i, value := range data {
++		if value != 0 {
++			continue
++		}
++		if i > start {
++			result = append(result, gostring(&data[start]))
++		} else {
++			result = append(result, "")
++		}
++		start = i + 1
++	}
++	return result
++}
++
+ func environ() []string {
+ 	return envs
+ }
+diff --git a/src/runtime/runtime2.go b/src/runtime/runtime2.go
+index be33932b24d16010920a8f9abb97e87c121ec49f..1415005d5067a22d4fc41cf419539071c68bc3b0 100644
+--- a/src/runtime/runtime2.go
++++ b/src/runtime/runtime2.go
+@@ -1501,6 +1501,9 @@ var (
+ 	isarchive bool // -buildmode=c-archive
+ )
+ 
++// libmusl is set by Linux libpreinit for Go archives and shared libraries.
++var libmusl bool
++
+ // Must agree with internal/buildcfg.FramePointerEnabled.
+ const framepointer_enabled = GOARCH == "amd64" || GOARCH == "arm64"
+ 
+diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
+index 3aa8c63d39d7b244f5c7d32401899bd326a846d9..7b2183a131a61118e9dcb2cc96790988a9c0bb51 100644
+--- a/src/runtime/tls_arm64.h
++++ b/src/runtime/tls_arm64.h
+@@ -10,7 +10,7 @@
+ #define TLS_linux
+ #endif
+ #ifdef TLS_linux
+-#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
++#define MRS_TPIDR_R27 WORD $0xd53bd05b // MRS TPIDR_EL0, R27
+ #endif
+ 
+ #ifdef GOOS_darwin
+@@ -21,19 +21,19 @@
+ #endif
+ #ifdef TLS_darwin
+ #define TLSG_IS_VARIABLE
+-#define MRS_TPIDR_R0 WORD $0xd53bd060 // MRS TPIDRRO_EL0, R0
++#define MRS_TPIDR_R27 WORD $0xd53bd07b // MRS TPIDRRO_EL0, R27
+ #endif
+ 
+ #ifdef GOOS_freebsd
+-#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
++#define MRS_TPIDR_R27 WORD $0xd53bd05b // MRS TPIDR_EL0, R27
+ #endif
+ 
+ #ifdef GOOS_netbsd
+-#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDRRO_EL0, R0
++#define MRS_TPIDR_R27 WORD $0xd53bd05b // MRS TPIDRRO_EL0, R27
+ #endif
+ 
+ #ifdef GOOS_openbsd
+-#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
++#define MRS_TPIDR_R27 WORD $0xd53bd05b // MRS TPIDR_EL0, R27
+ #endif
+ 
+ #ifdef GOOS_windows
+@@ -41,11 +41,42 @@
+ #endif
+ #ifdef TLS_windows
+ #define TLSG_IS_VARIABLE
+-#define MRS_TPIDR_R0 MOVD R18_PLATFORM, R0
++#define MRS_TPIDR_R27 MOVD R18_PLATFORM, R27
+ #endif
+ 
+ // Define something that will break the build if
+ // the GOOS is unknown.
+-#ifndef MRS_TPIDR_R0
+-#define MRS_TPIDR_R0 unknown_TLS_implementation_in_tls_arm64_h
++#ifndef MRS_TPIDR_R27
++#define MRS_TPIDR_R27 unknown_TLS_implementation_in_tls_arm64_h
++#endif
++
++#ifdef TLS_GD
++// General dynamic TLS model: the assembler lowers second MOVD (that gets the tls
++// variable's offset from thread pointer) to a 4-instruction sequence ADRP;LDR;ADD;BLR
++// (the external linker can sometimes relax it / nop-out some of them).
++// The result is returned in R0, and this macro is assumed to be used by functions
++// without stack frame, so we clobber R25 (to temporarily keep the return address)
++// and R27 (address of the __tlsdesc-stub).
++// Move SP to make sure __tlsdesc-stub does not overwrite FP saved at SP-8.
++#define LOAD_TLS_G_R0 \
++    MOVD LR, R25 \
++    SUB $16, RSP \
++    MOVD runtime·tls_g(SB), R0 \
++    ADD $16, RSP \
++    MOVD R25, LR
++#else
++// Get TLS variable's offset (using initial exec or local exec TLS model) from
++// the thread pointer, which can be obtained with LOAD_TP_R27 macro.
++#define LOAD_TLS_G_R0 \
++    MOVD runtime·tls_g(SB), R0
++#endif
++
++#ifdef TLS_darwin
++// Darwin may return unaligned thread pointer. Align it.
++#define LOAD_TP_R27 \
++    MRS_TPIDR_R27 \
++    AND   $-7, R27
++#else
++#define LOAD_TP_R27 \
++    MRS_TPIDR_R27
+ #endif
+diff --git a/src/runtime/tls_arm64.s b/src/runtime/tls_arm64.s
+index 52b3e8f2228e8078c8ae6b1c0a54ac283c1274b7..d0b56aedc010f69cf3bbb1c71b932e4ae9f5bd77 100644
+--- a/src/runtime/tls_arm64.s
++++ b/src/runtime/tls_arm64.s
+@@ -18,12 +18,8 @@ TEXT runtime·load_g(SB),NOSPLIT,$0
+ #endif
+ #endif
+ 
+-	MRS_TPIDR_R0
+-#ifdef TLS_darwin
+-	// Darwin sometimes returns unaligned pointers
+-	AND	$0xfffffffffffffff8, R0
+-#endif
+-	MOVD	runtime·tls_g(SB), R27
++	LOAD_TLS_G_R0
++	LOAD_TP_R27
+ 	MOVD	(R0)(R27), g
+ 
+ nocgo:
+@@ -39,12 +35,8 @@ TEXT runtime·save_g(SB),NOSPLIT,$0
+ #endif
+ #endif
+ 
+-	MRS_TPIDR_R0
+-#ifdef TLS_darwin
+-	// Darwin sometimes returns unaligned pointers
+-	AND	$0xfffffffffffffff8, R0
+-#endif
+-	MOVD	runtime·tls_g(SB), R27
++	LOAD_TLS_G_R0
++	LOAD_TP_R27
+ 	MOVD	g, (R0)(R27)
+ 
+ nocgo:

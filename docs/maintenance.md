@@ -1,0 +1,125 @@
+# Maintenance and troubleshooting
+
+## Invariants
+
+Treat these as regression-sensitive:
+
+1. Capture the default underlay network before creating `VpnConnection`.
+2. Call `protectProcessNet()` after every `VpnConnection.create()`.
+3. Bind Go transport sockets to the captured underlay network.
+4. Duplicate each TUN fd before Go assumes ownership.
+5. Keep `harmonyTUN` free of denied Linux ioctls and route-netlink calls.
+6. Apply router and DNS snapshots as one generation.
+7. Preserve the delayed one-second stabilization rebuild.
+8. Keep `RouteAll`, `CorpDNS`, and netstack enabled for Apps/MagicDNS.
+9. Never publish full route snapshots through common events.
+10. Never log auth keys or interactive AuthURLs.
+
+## Log tags
+
+| Tag | Layer | Typical failures |
+| --- | --- | --- |
+| `TailscaleTray` | UI ability/status bar | registration, hide/show |
+| `TailscaleVPN` | VPN extension | TUN create/rebuild, status parsing |
+| `TailscaleNative` | N-API/C++ | `dlopen`, missing symbols, bad arguments |
+| Go standard log | Go core | control, DERP, DNS, backend diagnostics |
+
+Useful commands:
+
+```powershell
+$hdc = 'C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains\hdc.exe'
+& $hdc shell ifconfig vpn-tun
+& $hdc shell hilog -x -T TailscaleVPN
+& $hdc shell hilog -x -T TailscaleNative
+& $hdc shell hilog -x -T TailscaleTray
+& $hdc shell ps -ef | Select-String 'com.tailscale.hos'
+```
+
+## Failure guide
+
+### Backend is Running but `vpn-tun` is missing
+
+Likely cause: the previous `VpnConnection.destroy()` cleanup removed the
+replacement interface. Check that the same-generation stabilization rebuild
+runs one second later and that it is not canceled by a newer generation.
+
+### Direct `100.x.y.z` works, names do not
+
+Check `dns.proxied`, DNS routes, and that netstack was created, registered, and
+started. Verify HarmonyOS VPN DNS points at the configuration published by the
+Go DNS manager. Do not replace MagicDNS with an ad-hoc resolver.
+
+### Exit node works, but Apps fail after disabling it
+
+Check that `ExitNodeIDSet` is true when clearing the ID, `RouteAll` remains
+enabled, and the next router generation still contains App Connector host
+routes. Compare route counts before enabling, while enabled, and after
+disabling the exit node.
+
+### Login browser does not open
+
+Check `AUTH_URL` event subscription before starting the VPN, `AuthURL` changes
+in Go status, and `UIAbilityContext.openLink`. Do not print the URL while
+debugging; log only whether it was present/published.
+
+### Tailscale control or DERP disconnects after VPN starts
+
+Check the captured network ID, `protectProcessNet`, and the Go netns overlay.
+The strongest signal is an `OH_NetConn_BindSocket` error. Verify the overlay
+replaced the correct upstream `netns_linux.go` path during the Go build.
+
+### HAP install fails while VPN is connected
+
+Disconnect through the app, wait for `com.tailscale.hos:vpn` to exit, then
+install again. Avoid force-installing repeatedly over an active system VPN.
+
+### HAP install fails on a different PC
+
+The developer signing profile may not include that device. Re-sign locally in
+DevEco Studio or use a production distribution profile. Do not add signing
+material to Git to solve this.
+
+## Regression matrix
+
+Run on a physical HarmonyOS PC after networking changes:
+
+| Test | Expected result |
+| --- | --- |
+| Start app | Main window and status bar icon appear |
+| Connect with no saved state | Browser login opens once |
+| Complete login | `Running` and a `100.x.y.z` address appear |
+| Tailnet IPv4 ping | No packet loss beyond normal network variance |
+| `ssh user@100.x.y.z` | TCP/SSH connection succeeds |
+| `ssh user@machine-name` | MagicDNS resolves and SSH succeeds |
+| Configured Apps domain | Resolves through Tailscale and connects |
+| Select exit node | Default traffic uses selected peer |
+| Disable exit node | Apps routes still work |
+| Copy machine name/IP | Correct text reaches system pasteboard |
+| Close title-bar | Window hides; VPN and traffic continue |
+| Left-click tray | Main window is restored |
+| Tray right-click Exit | UI and VPN processes terminate |
+| Reopen application | State is retained; reconnect works |
+
+For an Apps regression, record route count and DNS diagnostic fields rather
+than copying the full route list into logs or common events.
+
+## Updating upstream Tailscale
+
+1. Record the old and new upstream commit IDs.
+2. Review mobile-platform and `netns` interface changes.
+3. Reapply the overlay only through `build.ps1`; do not edit the sibling repo.
+4. Rebuild with the patched Go toolchain.
+5. Verify C ABI symbols and `dlopen` on device before testing networking.
+6. Run the complete regression matrix, with special attention to DNS/Apps and
+   underlay socket protection.
+7. Update `THIRD_PARTY_NOTICES.md` if licensing changes.
+
+## Adding a feature
+
+Prefer upstream interfaces. Platform-specific changes should remain in ArkTS,
+the N-API bridge, `harmonyTUN`, `vpnFacade`, or the build overlay. Add a new
+abstraction only when the upstream contract cannot represent the HarmonyOS
+behavior.
+
+Keep new UI-to-VPN commands small and explicit. For large or sensitive state,
+use an internal API designed for size/privacy rather than common-event payloads.

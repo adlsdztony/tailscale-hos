@@ -1,0 +1,133 @@
+# HarmonyOS VPN, routing, and DNS
+
+## Connection sequence
+
+```mermaid
+sequenceDiagram
+    participant UI as Index.ets
+    participant V as TailscaleVpnAbility
+    participant H as HarmonyOS VpnConnection
+    participant N as Native bridge
+    participant G as Go/Tailscale
+
+    UI->>V: startVpnExtensionAbility
+    V->>N: getDefaultNetId
+    Note over V,N: Capture underlay before VPN creation
+    V->>H: create probe VPN (10.200.0.1/32, 100.64.0.0/10)
+    H-->>V: TUN fd
+    V->>H: protectProcessNet
+    V->>N: startTailscale(fd, stateDir, "", netId)
+    N->>G: dup(fd), start LocalBackend/wgengine/netstack
+    G-->>V: status JSON with router/DNS generation
+    V->>H: destroy probe VPN
+    V->>H: create VPN with Tailscale addresses/routes/DNS
+    H-->>V: replacement TUN fd
+    V->>N: replaceTailscaleTunFd
+    N->>G: dup(fd), harmonyTUN.ReplaceFD
+    V->>H: repeat same generation after 1 second
+```
+
+## Why a probe TUN exists
+
+`VpnConnection.create()` requires an address and routes before Tailscale has
+logged in and received its `100.x.y.z` address. The extension therefore starts
+with `10.200.0.1/32` and `100.64.0.0/10`. Once the Go router/DNS facade publishes
+an IPv4-bearing configuration, the extension rebuilds the platform VPN with the
+real Tailscale configuration.
+
+HarmonyOS does not allow mutating addresses on an existing `VpnConnection`, so
+rebuilding the connection and replacing the Go-side fd is required.
+
+## Reconfiguration generations
+
+`vpnFacade` combines the latest upstream `router.Config` and `dns.OSConfig`.
+`ReconfigureVPN()` publishes a snapshot only when either changes and increments
+`generation`. ArkTS ignores generations it has already applied.
+
+The extension waits for at least one IPv4 address before replacing the probe
+VPN. After applying a generation it repeats the same configuration once after
+one second. On the tested PC, destruction of the previous `VpnConnection` can
+briefly remove the newly created interface; the delayed rebuild makes
+`vpn-tun` durable. Preserve the generation guard and stabilization pass unless
+the platform behavior is revalidated.
+
+## TUN fd ownership
+
+- HarmonyOS returns the original fd from `VpnConnection.create()`.
+- The C ABI duplicates it before handing it to Go.
+- `harmonyTUN` owns the duplicate and closes it on replacement or shutdown.
+- `harmonyTUN.ReplaceFD` accepts ownership of the new duplicate even on error.
+- ArkTS destroys the old `VpnConnection`; it must not try to reuse the old fd.
+
+`harmonyTUN` deliberately avoids `TUNGETIFF` and Linux TUN configuration ioctls,
+which are denied to the application. It implements only packet I/O, MTU 1280,
+up/down events, nonblocking operation, and synchronized fd replacement.
+
+The read loop polls for 250 ms so replacement/close can be observed without a
+permanent block. `generation` prevents a read from consuming the wrong fd after
+a concurrent replacement.
+
+## Preventing VPN recursion
+
+Tailscale's control, DERP, and peer transport sockets must use the physical
+network rather than re-entering `vpn-tun`.
+
+The implementation uses both platform mechanisms:
+
+1. Capture `OH_NetConn_GetDefaultNet` before creating the VPN.
+2. Call `VpnConnection.protectProcessNet()` after each VPN creation.
+3. Pass the captured network ID to Go through
+   `TS_HARMONY_UNDERLAY_NET_ID`.
+4. Replace upstream `net/netns/netns_linux.go` at build time with
+   `overlays/netns_ohos.go`.
+5. Bind every non-loopback Go transport socket with
+   `OH_NetConn_BindSocket(fd, underlayNetHandle)`.
+
+The process-level call alone was not sufficient on the tested PC. Removing the
+socket overlay causes control/DERP/magicsock traffic to route into the VPN and
+eventually disconnect.
+
+## DNS and MagicDNS
+
+The Go DNS configurator cannot read Linux resolver files after the VPN is
+active. `harmony_dns.go` queries the captured physical network using
+`OH_NetConn_GetConnectionProperties` and returns those servers from
+`vpnFacade.GetBaseConfig()`.
+
+Tailscale's DNS manager then produces the VPN-facing resolver configuration.
+HarmonyOS receives its nameservers and search domains through `VpnConfig`.
+`SupportsSplitDNS()` currently returns false, so upstream Tailscale/netstack
+provides the required DNS proxy behavior.
+
+MagicDNS requires `wgengine/netstack` to be created and started with:
+
+```text
+ProcessLocalIPs = false
+ProcessSubnets = true
+sys.NetstackRouter = true
+```
+
+Without netstack, packets reach the quad-100 DNS address but no service answers
+them. The symptom is that `ssh user@machine-name` and Tailscale Apps fail while
+direct `100.x.y.z` traffic can still work.
+
+## Tailscale Apps / App Connector
+
+Apps depend on both accepted routes and Tailscale DNS. Keep `RouteAll` and
+`CorpDNS` enabled. The blank `tailscale.com/feature/conn25` import registers the
+new capability hooks when the tailnet uses them; older control-provided App
+Connector DNS routes remain supported.
+
+Large route counts are expected. A tailnet with many Apps domains can produce
+more than a thousand host routes. Keep them inside the VPN process and publish
+only user-facing status to `Index.ets`.
+
+## Exit nodes
+
+The UI lists peers whose `PeerStatus.ExitNodeOption` is true. Selection sends
+the peer's stable node ID to Go, which calls `LocalBackend.EditPrefs` with
+`ExitNodeIDSet`. An empty ID disables the exit node.
+
+Default IPv4/IPv6 routes arrive through the normal router snapshot. Disabling
+an exit node must restore the App Connector route set, not merely remove all
+non-tailnet routes.

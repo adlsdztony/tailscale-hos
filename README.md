@@ -24,7 +24,7 @@ The beta HAP is developer-signed. The target HarmonyOS PC must be in developer
 mode and accepted by the signing profile.
 
 ```powershell
-hdc install -r .\tailscale-hos-v0.1.0-beta.1-arm64.hap
+hdc install -r .\tailscale-hos-v1.0.0-beta.1-arm64.hap
 ```
 
 Open **Tailscale HOS**, select **Connect**, and complete login in the browser.
@@ -66,6 +66,16 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
   assembleHap --mode module -p product=default -p module=entry@default `
   -p buildMode=release --no-daemon
 ```
+
+## Documentation
+
+Maintainer documentation is organized under [`docs/`](docs/README.md):
+
+- [System architecture](docs/architecture.md)
+- [HarmonyOS VPN, routing, and DNS](docs/vpn-and-routing.md)
+- [Go core and native bridge](docs/go-core.md)
+- [Build, deployment, and release](docs/build-and-release.md)
+- [Maintenance and troubleshooting](docs/maintenance.md)
 
 ## Scope
 

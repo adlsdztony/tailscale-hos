@@ -1,49 +1,141 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { statusBarManager } from '@kit.DeskTopExtensionKit';
+import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 
 const DOMAIN = 0x0000;
+const TAG = 'TailscaleTray';
 
 export default class EntryAbility extends UIAbility {
+  private windowStage?: window.WindowStage;
+  private trayRegistered: boolean = false;
+
+  private readonly handleStatusBarIconClick = (): void => {
+    void this.showMainWindow();
+  };
+
+  private readonly handleWindowStageClose = (): boolean => {
+    void this.hideMainWindow();
+    return true;
+  };
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
   }
 
   onDestroy(): void {
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
+    if (this.trayRegistered) {
+      statusBarManager.off('statusBarIconClick', this.handleStatusBarIconClick);
+    }
+    this.unregisterWindowStageClose();
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    // Main window is created, set main page for this ability
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageCreate');
+    this.windowStage = windowStage;
+    try {
+      windowStage.on('windowStageClose', this.handleWindowStageClose);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to listen for window close: %{public}s', JSON.stringify(err));
+    }
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, TAG, 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
-      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      hilog.info(DOMAIN, TAG, 'Succeeded in loading the content.');
     });
+
+    void this.registerStatusBar();
 
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
+      hilog.error(DOMAIN, TAG, 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
     }
   }
 
   onWindowStageDestroy(): void {
-    // Main window is destroyed, release UI related resources
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
+    this.unregisterWindowStageClose();
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageDestroy');
   }
 
   onForeground(): void {
-    // Ability has brought to foreground
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
   }
 
   onBackground(): void {
-    // Ability has back to background
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
+    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
+  }
+
+  private async registerStatusBar(): Promise<void> {
+    try {
+      const supported = await statusBarManager.isStatusBarCapabilitySupported(this.context);
+      if (!supported) {
+        hilog.warn(DOMAIN, TAG, '%{public}s', 'Status bar capability is not available');
+        return;
+      }
+
+      const resourceMgr = this.context.resourceManager;
+      const whiteData = resourceMgr.getRawFileContentSync('tailscale_tray_white.svg');
+      const blackData = resourceMgr.getRawFileContentSync('tailscale_tray_black.svg');
+      const whiteSource = image.createImageSource(whiteData.buffer);
+      const blackSource = image.createImageSource(blackData.buffer);
+      const whitePixelMap = await whiteSource.createPixelMap();
+      const blackPixelMap = await blackSource.createPixelMap();
+
+      const item: statusBarManager.StatusBarItem = {
+        icons: {
+          white: whitePixelMap,
+          black: blackPixelMap
+        },
+        quickOperation: {
+          abilityName: '',
+          title: 'Tailscale HOS',
+          height: 1
+        },
+        hoverTips: 'Tailscale HOS'
+      };
+
+      statusBarManager.on('statusBarIconClick', this.handleStatusBarIconClick);
+      statusBarManager.addToStatusBar(this.context, item);
+      this.trayRegistered = true;
+      hilog.info(DOMAIN, TAG, '%{public}s', 'Status bar icon registered');
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to register status bar icon: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private async hideMainWindow(): Promise<void> {
+    try {
+      await this.context.hideAbility();
+      hilog.info(DOMAIN, TAG, '%{public}s', 'Main window hidden; service remains active');
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to hide main window: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private async showMainWindow(): Promise<void> {
+    try {
+      await this.context.showAbility();
+      hilog.info(DOMAIN, TAG, '%{public}s', 'Main window restored from status bar');
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to restore main window: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private unregisterWindowStageClose(): void {
+    if (!this.windowStage) {
+      return;
+    }
+    try {
+      this.windowStage.off('windowStageClose', this.handleWindowStageClose);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to stop listening for window close: %{public}s', JSON.stringify(err));
+    }
+    this.windowStage = undefined;
   }
 }

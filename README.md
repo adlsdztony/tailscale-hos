@@ -11,7 +11,10 @@ and embeds the upstream Tailscale Go networking core.
 - Copy peer names and IP addresses
 - MagicDNS and Tailscale Apps / App Connector routing
 - Exit-node selection
+- Automatic connection whenever the application starts
+- Direct link to HarmonyOS application startup management
 - System status bar icon with hide-to-tray behavior
+- System light and dark color modes
 - ARM64 HarmonyOS PC support
 
 The first beta was tested on a physical ARM64 HarmonyOS PC running API 26.
@@ -27,7 +30,10 @@ mode and accepted by the signing profile.
 hdc install -r .\tailscale-hos-v1.0.0-beta.1-arm64.hap
 ```
 
-Open **Tailscale HOS**, select **Connect**, and complete login in the browser.
+Open **Tailscale HOS**. The VPN starts automatically; complete login in the
+browser when the saved Tailscale state is not already authenticated. To launch
+it at sign-in, use **Launch at startup** in the app and add **Tailscale HOS** in
+HarmonyOS application startup management.
 
 ## Build
 
@@ -44,7 +50,8 @@ Requirements:
 - Windows and DevEco Studio
 - HarmonyOS SDK / Native SDK API 26
 - ARM64 target
-- A sibling checkout of the upstream `tailscale` repository
+- A sibling checkout of upstream Tailscale pinned to stable tag `v1.102.2`
+  (`eb67e5dcbe145d63e1128b9b4b630f8a82da101f`)
 - A HarmonyOS-compatible patched Go 1.26.6 toolchain for building the Go shared
   library
 

@@ -2,10 +2,16 @@ import { common, Want } from '@kit.AbilityKit';
 import { BusinessError, commonEventManager, pasteboard } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
 
+const BUNDLE_NAME = 'com.tailscale.hos';
 const VPN_WANT: Want = {
   deviceId: '',
-  bundleName: 'com.tailscale.hos',
+  bundleName: BUNDLE_NAME,
   abilityName: 'TailscaleVpnAbility'
+};
+const AUTO_STARTUP_SETTINGS_WANT: Want = {
+  bundleName: 'com.huawei.hmos.settings',
+  abilityName: 'com.huawei.hmos.settings.MainAbility',
+  uri: 'pc_app_setup_settings'
 };
 const AUTH_URL_EVENT = 'com.tailscale.hos.AUTH_URL';
 const STATUS_EVENT = 'com.tailscale.hos.STATUS';
@@ -45,9 +51,10 @@ struct Index {
   @State copyFeedback: string = '';
   private eventSubscriber?: commonEventManager.CommonEventSubscriber;
   private copyFeedbackTimer: number = -1;
+  private vpnStartPending: boolean = false;
 
   aboutToAppear(): void {
-    this.subscribeToEvents();
+    void this.initialize();
   }
 
   aboutToDisappear(): void {
@@ -61,11 +68,18 @@ struct Index {
     }
   }
 
-  private async subscribeToEvents(): Promise<void> {
+  private async initialize(): Promise<void> {
+    const subscribed: boolean = await this.subscribeToEvents();
+    if (subscribed) {
+      await this.startVpn();
+    }
+  }
+
+  private async subscribeToEvents(): Promise<boolean> {
     try {
       this.eventSubscriber = await commonEventManager.createSubscriber({
         events: [AUTH_URL_EVENT, STATUS_EVENT],
-        publisherBundleName: 'com.tailscale.hos'
+        publisherBundleName: BUNDLE_NAME
       });
       commonEventManager.subscribe(this.eventSubscriber,
         (error: BusinessError, data: commonEventManager.CommonEventData): void => {
@@ -82,9 +96,19 @@ struct Index {
             this.applyStatus(data.data);
           }
         });
+      return true;
     } catch (error) {
       this.statusText = 'Unable to prepare Tailscale events';
+      return false;
     }
+  }
+
+  private openAutoStartupSettings(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    context.startAbility(AUTO_STARTUP_SETTINGS_WANT).catch((error: BusinessError): void => {
+      const settingsError = error as BusinessError;
+      this.statusText = `Startup settings unavailable (${settingsError.code})`;
+    });
   }
 
   private applyStatus(statusJSON: string): void {
@@ -109,6 +133,10 @@ struct Index {
   }
 
   private async startVpn(): Promise<void> {
+    if (this.vpnStartPending || this.backendState !== 'Stopped') {
+      return;
+    }
+    this.vpnStartPending = true;
     this.statusText = 'Waiting for VPN authorization';
     try {
       await vpnExtension.startVpnExtensionAbility(VPN_WANT);
@@ -116,6 +144,8 @@ struct Index {
     } catch (error) {
       const vpnError = error as BusinessError;
       this.statusText = `VPN start failed (${vpnError.code})`;
+    } finally {
+      this.vpnStartPending = false;
     }
   }
 
@@ -136,7 +166,7 @@ struct Index {
   private setExitNode(stableID: string): void {
     this.statusText = stableID.length === 0 ? 'Disabling exit node' : 'Switching exit node';
     commonEventManager.publish(SET_EXIT_NODE_EVENT, {
-      bundleName: 'com.tailscale.hos',
+      bundleName: BUNDLE_NAME,
       data: stableID
     }, (error: BusinessError): void => {
       if (error !== undefined && error !== null) {
@@ -187,10 +217,10 @@ struct Index {
         Text(machine.name)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#1F2937')
+          .fontColor($r('app.color.text_body'))
         Text(machine.online ? 'Online' : 'Offline')
           .fontSize(12)
-          .fontColor(machine.online ? '#16803C' : '#6B7280')
+          .fontColor(machine.online ? $r('app.color.status_online_text') : $r('app.color.text_tertiary'))
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -206,25 +236,25 @@ struct Index {
         Circle()
           .width(9)
           .height(9)
-          .fill(machine.online ? '#16A34A' : '#9CA3AF')
+          .fill(machine.online ? $r('app.color.status_online') : $r('app.color.status_offline'))
         Column({ space: 3 }) {
           Row({ space: 8 }) {
             Text(machine.name)
               .fontSize(16)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#111827')
+              .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             if (machine.self) {
               Text('This device')
                 .fontSize(11)
-                .fontColor('#475569')
+                .fontColor($r('app.color.text_secondary'))
             }
           }
           if (machine.dnsName !== undefined && machine.dnsName.length > 0) {
             Text(machine.dnsName)
               .fontSize(12)
-              .fontColor('#6B7280')
+              .fontColor($r('app.color.text_tertiary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -244,7 +274,7 @@ struct Index {
           Text(ip)
             .fontSize(13)
             .fontFamily('monospace')
-            .fontColor('#374151')
+            .fontColor($r('app.color.text_body'))
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -268,15 +298,15 @@ struct Index {
         Circle()
           .width(11)
           .height(11)
-          .fill(this.isConnected() ? '#16A34A' : '#9CA3AF')
+          .fill(this.isConnected() ? $r('app.color.status_online') : $r('app.color.status_offline'))
         Column({ space: 3 }) {
           Text('Tailscale HOS')
             .fontSize(22)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#111827')
+            .fontColor($r('app.color.text_primary'))
           Text(this.copyFeedback.length > 0 ? this.copyFeedback : this.statusText)
             .fontSize(13)
-            .fontColor('#64748B')
+            .fontColor($r('app.color.text_secondary'))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -297,18 +327,42 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 28, right: 28, top: 18, bottom: 18 })
-      .backgroundColor('#FFFFFF')
+      .backgroundColor($r('app.color.surface'))
 
-      Divider().color('#E5E7EB')
+      Divider().color($r('app.color.divider'))
 
       Scroll() {
         Column({ space: 28 }) {
+          Row({ space: 16 }) {
+            Column({ space: 3 }) {
+              Text('Launch at startup')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              Text('Open system application startup management')
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(20)
+              .fontColor([$r('app.color.text_secondary')])
+          }
+          .width('100%')
+          .height(72)
+          .padding({ left: 22, right: 22 })
+          .backgroundColor($r('app.color.surface'))
+          .onClick((): void => {
+            this.openAutoStartupSettings();
+          })
+
           if (this.isConnected()) {
             Column() {
               Text('Exit node')
                 .fontSize(18)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#111827')
+                .fontColor($r('app.color.text_primary'))
                 .width('100%')
                 .margin({ bottom: 8 })
 
@@ -322,55 +376,55 @@ struct Index {
                   })
                 Text('None')
                   .fontSize(15)
-                  .fontColor('#1F2937')
+                  .fontColor($r('app.color.text_body'))
               }
               .width('100%')
               .height(52)
 
               ForEach(this.exitNodes(), (machine: MachineStatus): void => {
-                Divider().color('#EEF0F2')
+                Divider().color($r('app.color.divider_subtle'))
                 this.exitNodeRow(machine)
               }, (machine: MachineStatus): string => machine.id)
             }
             .width('100%')
             .padding({ left: 22, right: 22, top: 20, bottom: 12 })
-            .backgroundColor('#FFFFFF')
+            .backgroundColor($r('app.color.surface'))
 
             Column() {
               Row() {
                 Text('Machines')
                   .fontSize(18)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor('#111827')
+                  .fontColor($r('app.color.text_primary'))
                   .layoutWeight(1)
                 Text(`${this.machines.length}`)
                   .fontSize(13)
-                  .fontColor('#64748B')
+                  .fontColor($r('app.color.text_secondary'))
               }
               .width('100%')
               .margin({ bottom: 4 })
 
               ForEach(this.machines, (machine: MachineStatus): void => {
                 this.machineRow(machine)
-                Divider().color('#EEF0F2')
+                Divider().color($r('app.color.divider_subtle'))
               }, (machine: MachineStatus): string => machine.id)
             }
             .width('100%')
             .padding({ left: 22, right: 22, top: 20 })
-            .backgroundColor('#FFFFFF')
+            .backgroundColor($r('app.color.surface'))
           } else {
             Column({ space: 10 }) {
               Text('Not connected')
                 .fontSize(18)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#1F2937')
+                .fontColor($r('app.color.text_body'))
               Text('Connect to view machines and routing options.')
                 .fontSize(14)
-                .fontColor('#64748B')
+                .fontColor($r('app.color.text_secondary'))
             }
             .width('100%')
             .padding(36)
-            .backgroundColor('#FFFFFF')
+            .backgroundColor($r('app.color.surface'))
           }
         }
         .width('100%')
@@ -383,6 +437,6 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#F3F4F6')
+    .backgroundColor($r('app.color.page_background'))
   }
 }

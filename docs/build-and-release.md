@@ -6,7 +6,8 @@
 - DevEco Studio with HarmonyOS SDK and Native SDK API 26
 - Physical HarmonyOS PC/2in1 in developer mode
 - ARM64 (`arm64-v8a`)
-- Sibling upstream `tailscale/` checkout
+- Sibling upstream `tailscale/` checkout at stable tag `v1.102.2`
+  (`eb67e5dcbe145d63e1128b9b4b630f8a82da101f`)
 - HarmonyOS-compatible patched Go 1.26.6
 
 ## Workspace layout
@@ -24,6 +25,10 @@ project or copy platform changes into the upstream Tailscale checkout.
 
 The committed `build-profile.json5` deliberately contains no certificate,
 profile, keystore path, or password. Configure signing locally in DevEco Studio.
+
+For a machine-local backup, use `build-profile.local-signing.json5`. The name is
+ignored by Git. Keep the committed `build-profile.json5` unsigned and copy only
+the required signing values into it for a local signed build.
 
 Never commit generated signing material. A developer-signed HAP may be limited
 to devices registered in its profile. Production distribution requires a
@@ -87,6 +92,10 @@ $hdc = 'C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains
 & $hdc install -r '.\entry\build\default\outputs\default\entry-default-signed.hap'
 & $hdc shell aa start -a EntryAbility -b com.tailscale.hos
 ```
+
+Launching `EntryAbility` starts the VPN automatically. If the node is not yet
+authenticated, the browser login flow opens after the VPN extension publishes
+its authentication URL.
 
 ## Release checklist
 

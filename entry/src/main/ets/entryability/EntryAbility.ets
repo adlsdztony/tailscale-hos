@@ -10,6 +10,7 @@ const TAG = 'TailscaleTray';
 export default class EntryAbility extends UIAbility {
   private windowStage?: window.WindowStage;
   private trayRegistered: boolean = false;
+  private launchedFromAutoStartup: boolean = false;
 
   private readonly handleStatusBarIconClick = (): void => {
     void this.showMainWindow();
@@ -21,7 +22,10 @@ export default class EntryAbility extends UIAbility {
   };
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
+    this.launchedFromAutoStartup =
+      launchParam.launchReason === AbilityConstant.LaunchReason.AUTO_STARTUP;
+    hilog.info(DOMAIN, TAG, 'Ability onCreate, auto startup: %{public}s',
+      this.launchedFromAutoStartup.toString());
   }
 
   onDestroy(): void {
@@ -47,14 +51,20 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       hilog.info(DOMAIN, TAG, 'Succeeded in loading the content.');
+      void this.completeWindowSetup();
     });
-
-    void this.registerStatusBar();
 
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private async completeWindowSetup(): Promise<void> {
+    await this.registerStatusBar();
+    if (this.launchedFromAutoStartup) {
+      await this.hideMainWindow();
     }
   }
 

@@ -136,23 +136,32 @@ GOHOSTARCH=amd64
 ## 4. Check out the tested Tailscale revision
 
 The Go module uses a local replacement and expects `tailscale/` beside
-`hos_tailscale/`. The beta was built from:
+`hos_tailscale/`. The tested stable upstream release is `v1.102.2`, at:
 
 ```text
-0953fd9a97e9697fb496c0e1d3a0e2a45bc264ea
+eb67e5dcbe145d63e1128b9b4b630f8a82da101f
 ```
 
 ```powershell
 $tailscaleRoot = Join-Path $workspaceRoot 'tailscale'
 git clone https://github.com/tailscale/tailscale.git $tailscaleRoot
-git -C $tailscaleRoot checkout --detach 0953fd9a97e9697fb496c0e1d3a0e2a45bc264ea
+git -C $tailscaleRoot fetch origin tag v1.102.2
+git -C $tailscaleRoot checkout --detach v1.102.2
 ```
 
 When the sibling repository already exists, verify it instead of overwriting it:
 
 ```powershell
 git -C $tailscaleRoot rev-parse HEAD
+git -C $tailscaleRoot describe --tags --exact-match
 git -C $tailscaleRoot status --short
+```
+
+Expected revision and tag:
+
+```text
+eb67e5dcbe145d63e1128b9b4b630f8a82da101f
+v1.102.2
 ```
 
 ## 5. Build the ARM64 HarmonyOS shared library
@@ -279,8 +288,8 @@ $hap = '.\entry\build\default\outputs\default\entry-default-signed.hap'
 & $hdc shell ps -ef | Select-String 'com.tailscale.hos'
 ```
 
-After selecting **Connect** and completing browser login, verify runtime loading,
-the platform TUN, and tailnet traffic:
+After launching the app and completing browser login if requested, verify
+runtime loading, the platform TUN, and tailnet traffic:
 
 ```powershell
 & $hdc shell hilog -x -T TailscaleNative

@@ -85,8 +85,11 @@ Run on a physical HarmonyOS PC after networking changes:
 
 | Test | Expected result |
 | --- | --- |
-| Start app | Main window and status bar icon appear |
-| Connect with no saved state | Browser login opens once |
+| Start app | Main window and status bar icon appear; VPN connects automatically |
+| Open Launch at startup | System application startup management opens directly |
+| System auto-start launch | Window stays hidden; tray and VPN remain active |
+| Light/dark system mode | Text, surfaces, and dividers remain legible |
+| First launch with no saved state | Browser login opens once |
 | Complete login | `Running` and a `100.x.y.z` address appear |
 | Tailnet IPv4 ping | No packet loss beyond normal network variance |
 | `ssh user@100.x.y.z` | TCP/SSH connection succeeds |
@@ -98,14 +101,16 @@ Run on a physical HarmonyOS PC after networking changes:
 | Close title-bar | Window hides; VPN and traffic continue |
 | Left-click tray | Main window is restored |
 | Tray right-click Exit | UI and VPN processes terminate |
-| Reopen application | State is retained; reconnect works |
+| Reopen application | State is retained; reconnect starts automatically |
 
 For an Apps regression, record route count and DNS diagnostic fields rather
 than copying the full route list into logs or common events.
 
 ## Updating upstream Tailscale
 
-1. Record the old and new upstream commit IDs.
+1. Start from the current stable pin, `v1.102.2` at
+   `eb67e5dcbe145d63e1128b9b4b630f8a82da101f`, and record the old and new
+   upstream tag and commit IDs.
 2. Review mobile-platform and `netns` interface changes.
 3. Reapply the overlay only through `build.ps1`; do not edit the sibling repo.
 4. Rebuild with the patched Go toolchain.

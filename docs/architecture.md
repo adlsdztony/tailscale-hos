@@ -51,12 +51,31 @@ bar item and system-managed VPN extension define the lifetime. A two-second
 timer inside the active VPN extension only transfers status/configuration from
 Go to ArkTS.
 
+## Startup and window lifecycle
+
+`Index.aboutToAppear()` first subscribes to the authentication and status
+events, then calls `startVpnExtensionAbility()`. This ordering matters: starting
+the VPN before subscribing can lose a fast authentication URL or initial state
+event. The same path runs for every application launch, so no manual Connect
+action is required.
+
+HarmonyOS owns the sign-in startup policy. The UI opens the system page with an
+explicit Want for `com.huawei.hmos.settings.MainAbility` and URI
+`pc_app_setup_settings`; it does not request the system-only
+`ohos.permission.MANAGE_APP_BOOT` permission. When HarmonyOS launches the app
+with `LaunchReason.AUTO_STARTUP`, `EntryAbility` registers the status bar item,
+loads the normal page, starts the VPN, and then hides the main window.
+
+Light and dark colors are semantic resources under `resources/base/element`
+and `resources/dark/element`. Keep UI colors in those resources so the system
+color mode can be followed without rebuilding the page.
+
 ## Ownership boundaries
 
 | Owner | Responsibilities | Must not own |
 | --- | --- | --- |
-| `EntryAbility` | Window lifecycle, tray registration, hide/show | VPN or Go state |
-| `Index.ets` | Rendering, copy actions, connect/disconnect, exit-node command | Full route arrays or TUN fd |
+| `EntryAbility` | Window lifecycle, startup launch handling, tray registration, hide/show | VPN or Go state |
+| `Index.ets` | Rendering, auto-connect, settings link, copy actions, connect/disconnect, exit-node command | Full route arrays or TUN fd |
 | `TailscaleVpnAbility` | Platform VPN, underlay capture, Go lifecycle, config reconciliation | Tailscale protocol logic |
 | C++ N-API bridge | Type conversion, dynamic symbol loading, C string release | Long-lived network state |
 | Go core | Tailscale backend, engine, netstack, peer/control state | HarmonyOS UI/window APIs |

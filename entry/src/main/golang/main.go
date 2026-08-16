@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"time"
 	"unsafe"
 )
 
@@ -51,6 +52,12 @@ func HosTailscaleStart(fd C.int, stateDir *C.char, authKey *C.char, underlayNetI
 //export HosTailscaleStatus
 func HosTailscaleStatus() *C.char {
 	return C.CString(tailscaleStatusJSON())
+}
+
+//export HosTailscaleWaitStatus
+func HosTailscaleWaitStatus(after C.ulonglong, timeoutMillis C.int) *C.char {
+	timeout := time.Duration(timeoutMillis) * time.Millisecond
+	return C.CString(waitTailscaleStatusJSON(uint64(after), timeout))
 }
 
 //export HosTailscaleReplaceTunFd

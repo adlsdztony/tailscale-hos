@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"tailscale.com/appc"
 	"tailscale.com/feature/buildfeatures"
@@ -34,15 +36,17 @@ import (
 )
 
 type tailscaleRuntime struct {
-	backend  *ipnlocal.LocalBackend
-	engine   wgengine.Engine
-	netMon   *netmon.Monitor
-	facade   *vpnFacade
-	tun      *harmonyTUN
-	netstack *netstack.Impl
+	backend      *ipnlocal.LocalBackend
+	engine       wgengine.Engine
+	netMon       *netmon.Monitor
+	facade       *vpnFacade
+	tun          *harmonyTUN
+	netstack     *netstack.Impl
+	notifyCancel context.CancelFunc
 }
 
 type statusResponse struct {
+	Sequence     uint64            `json:"sequence"`
 	BackendState string            `json:"backendState"`
 	AuthURL      string            `json:"authURL,omitempty"`
 	TailscaleIPs []string          `json:"tailscaleIPs"`
@@ -89,10 +93,88 @@ var diagnosticState struct {
 	latest string
 }
 
+var statusSequence atomic.Uint64
+
+var statusEvents = struct {
+	sync.Mutex
+	changed chan struct{}
+}{changed: make(chan struct{})}
+
+func markStatusChanged() {
+	statusSequence.Add(1)
+	statusEvents.Lock()
+	close(statusEvents.changed)
+	statusEvents.changed = make(chan struct{})
+	statusEvents.Unlock()
+}
+
+func waitTailscaleStatusJSON(after uint64, timeout time.Duration) string {
+	if statusSequence.Load() <= after {
+		statusEvents.Lock()
+		if statusSequence.Load() <= after {
+			changed := statusEvents.changed
+			statusEvents.Unlock()
+			if timeout > 0 {
+				timer := time.NewTimer(timeout)
+				select {
+				case <-changed:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+				case <-timer.C:
+				}
+			} else {
+				<-changed
+			}
+		} else {
+			statusEvents.Unlock()
+		}
+	}
+	return tailscaleStatusJSON()
+}
+
 var sensitiveLogValue = regexp.MustCompile(`(?i)https?://\S+|tskey-\S+`)
 
+var coreLogState struct {
+	sync.Mutex
+	lastMessage string
+	lastEmit    time.Time
+	windowStart time.Time
+	windowCount int
+}
+
 func coreLogf(format string, args ...any) {
-	message := sensitiveLogValue.ReplaceAllString(fmt.Sprintf(format, args...), "<redacted>")
+	message := fmt.Sprintf(format, args...)
+	lowerMessage := strings.ToLower(message)
+	if strings.Contains(lowerMessage, "http://") || strings.Contains(lowerMessage, "https://") ||
+		strings.Contains(lowerMessage, "tskey-") {
+		message = sensitiveLogValue.ReplaceAllString(message, "<redacted>")
+		lowerMessage = strings.ToLower(message)
+	}
+	now := time.Now()
+	important := strings.Contains(lowerMessage, "error") || strings.Contains(lowerMessage, "failed") ||
+		strings.Contains(lowerMessage, "fatal") || strings.Contains(lowerMessage, "panic") ||
+		strings.Contains(lowerMessage, "login") || strings.Contains(lowerMessage, "state")
+	coreLogState.Lock()
+	if message == coreLogState.lastMessage && now.Sub(coreLogState.lastEmit) < 30*time.Second {
+		coreLogState.Unlock()
+		return
+	}
+	if coreLogState.windowStart.IsZero() || now.Sub(coreLogState.windowStart) >= time.Minute {
+		coreLogState.windowStart = now
+		coreLogState.windowCount = 0
+	}
+	if !important && (coreLogState.windowCount >= 12 || now.Sub(coreLogState.lastEmit) < 2*time.Second) {
+		coreLogState.Unlock()
+		return
+	}
+	coreLogState.lastMessage = message
+	coreLogState.lastEmit = now
+	coreLogState.windowCount++
+	coreLogState.Unlock()
 	diagnosticState.Lock()
 	diagnosticState.latest = message
 	diagnosticState.Unlock()
@@ -138,7 +220,7 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 	netmon.RegisterInterfaceGetter(harmonyInterfaces)
 	netMon := netmon.NewStatic()
 
-	facade := new(vpnFacade)
+	facade := newVPNFacade(markStatusChanged)
 	dialer := &tsdial.Dialer{Logf: logf}
 	engine, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
 		Tun:            tunDev,
@@ -209,17 +291,29 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		netMon.Close()
 		return fmt.Errorf("start Tailscale backend: %w", err)
 	}
+	notifyCtx, notifyCancel := context.WithCancel(context.Background())
+	go backend.WatchNotifications(notifyCtx,
+		ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches|
+			ipn.NotifyNoNetMap|ipn.NotifyInProcessNoDisconnect,
+		nil, func(notify *ipn.Notify) bool {
+			if statusNotifyRelevant(notify) {
+				markStatusChanged()
+			}
+			return true
+		})
 
 	coreState.runtime = &tailscaleRuntime{
-		backend:  backend,
-		engine:   engine,
-		netMon:   netMon,
-		facade:   facade,
-		tun:      tunDev,
-		netstack: netstackImpl,
+		backend:      backend,
+		engine:       engine,
+		netMon:       netMon,
+		facade:       facade,
+		tun:          tunDev,
+		netstack:     netstackImpl,
+		notifyCancel: notifyCancel,
 	}
 	keepTun = true
 	coreState.lastErr = ""
+	markStatusChanged()
 	if authKey == "" && !backend.StatusWithoutPeers().HaveNodeKey {
 		go func() {
 			if err := backend.StartLoginInteractive(context.Background()); err != nil {
@@ -228,6 +322,21 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		}()
 	}
 	return nil
+}
+
+func statusNotifyRelevant(notify *ipn.Notify) bool {
+	if notify.ErrMessage != nil || notify.LoginFinished != nil || notify.State != nil ||
+		notify.Prefs != nil || notify.SelfChange != nil || notify.InitialStatus != nil ||
+		notify.NetMap != nil || len(notify.PeersChanged) > 0 || len(notify.PeersRemoved) > 0 ||
+		notify.BrowseToURL != nil {
+		return true
+	}
+	for _, patch := range notify.PeerChangedPatch {
+		if patch != nil && patch.Online != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func replaceTailscaleTun(tunFD int) error {
@@ -260,9 +369,11 @@ func harmonyInterfaces() ([]netmon.Interface, error) {
 }
 
 func tailscaleStatusJSON() string {
+	sequence := statusSequence.Load()
 	coreState.Lock()
 	defer coreState.Unlock()
 	response := statusResponse{
+		Sequence:     sequence,
 		BackendState: "Stopped",
 		TailscaleIPs: []string{},
 		Machines:     []machineResponse{},
@@ -382,6 +493,7 @@ func setTailscaleExitNode(stableID string) error {
 		return err
 	}
 	coreState.lastErr = ""
+	markStatusChanged()
 	return nil
 }
 
@@ -391,8 +503,13 @@ func stopTailscale() {
 	coreState.runtime = nil
 	coreState.Unlock()
 	if runtime == nil {
+		markStatusChanged()
 		return
 	}
+	if runtime.notifyCancel != nil {
+		runtime.notifyCancel()
+	}
+	markStatusChanged()
 	runtime.backend.Shutdown()
 	runtime.netstack.Close()
 	runtime.engine.Close()

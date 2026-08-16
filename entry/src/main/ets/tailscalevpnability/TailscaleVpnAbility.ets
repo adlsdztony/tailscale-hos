@@ -32,6 +32,7 @@ interface MachineStatus {
 }
 
 interface CoreStatus {
+  sequence: number;
   backendState: string;
   authURL?: string;
   tailscaleIPs: Array<string>;
@@ -123,33 +124,52 @@ function vpnConfig(addressPrefixes: Array<string>, routePrefixes: Array<string>,
 export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private connection?: vpnExtension.VpnConnection;
   private tunFd: number = -1;
-  private statusTimer: number = -1;
-  private lastStatus: string = '';
+  private destroying: boolean = false;
+  private watchingStatus: boolean = false;
+  private statusSequence: number = 0;
+  private statusWatchRetryTimer: number = -1;
+  private lastStateSummary: string = '';
+  private lastPublishedStatus: string = '';
   private lastAuthURL: string = '';
   private lastDiagnostic: string = '';
   private lastDNSStatus: string = '';
   private appliedVpnGeneration: number = 0;
   private reconfiguringTun: boolean = false;
+  private pendingVPNStatus?: CoreVPNStatus;
+  private vpnRetryTimer: number = -1;
+  private vpnRetryDelay: number = 1000;
   private stabilizationTimer: number = -1;
   private commandSubscriber?: commonEventManager.CommonEventSubscriber;
 
   async onCreate(want: Want): Promise<void> {
     hilog.info(DOMAIN, TAG, 'VPN ability created: %{public}s', want.abilityName ?? '');
     await this.subscribeToCommands();
-    this.connection = vpnExtension.createVpnConnection(this.context);
+    if (this.destroying) {
+      return;
+    }
+    const probeConnection: vpnExtension.VpnConnection = vpnExtension.createVpnConnection(this.context);
+    this.connection = probeConnection;
 
     try {
       const underlayNetId: number = nativeBridge.getDefaultNetId();
       if (underlayNetId < 0) {
         throw new Error('Failed to capture the default underlay network');
       }
-      this.tunFd = await this.connection.create(vpnConfig(
+      this.tunFd = await probeConnection.create(vpnConfig(
         ['10.200.0.1/32'], ['100.64.0.0/10'], [], []));
+      if (this.destroying) {
+        await this.destroyVPNConnection(probeConnection);
+        return;
+      }
       hilog.info(DOMAIN, TAG, 'Probe TUN created with fd %{public}d', this.tunFd);
 
       // Protect only after the VPN exists, but before loading the Go bridge,
       // so every Tailscale transport socket uses the underlying network.
-      await this.connection.protectProcessNet();
+      await probeConnection.protectProcessNet();
+      if (this.destroying) {
+        await this.destroyVPNConnection(probeConnection);
+        return;
+      }
       hilog.info(DOMAIN, TAG, 'VPN process network protected');
 
       const goVersion: string = nativeBridge.getGoVersion();
@@ -162,25 +182,34 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       if (startError.length > 0) {
         throw new Error(startError);
       }
-      this.logTailscaleStatus();
-      this.statusTimer = setInterval(() => this.logTailscaleStatus(), 2000);
+      this.watchingStatus = true;
+      void this.watchTailscaleStatus();
     } catch (error) {
       const vpnError = error as Error;
-      hilog.error(DOMAIN, TAG, 'Failed to create probe TUN: %{public}s', vpnError.message);
+      if (!this.destroying) {
+        hilog.error(DOMAIN, TAG, 'Failed to create probe TUN: %{public}s', vpnError.message);
+      }
       await this.destroyConnection();
     }
   }
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'VPN ability destroyed');
-    if (this.statusTimer !== -1) {
-      clearInterval(this.statusTimer);
-      this.statusTimer = -1;
+    this.destroying = true;
+    this.watchingStatus = false;
+    if (this.statusWatchRetryTimer !== -1) {
+      clearTimeout(this.statusWatchRetryTimer);
+      this.statusWatchRetryTimer = -1;
     }
     if (this.stabilizationTimer !== -1) {
       clearTimeout(this.stabilizationTimer);
       this.stabilizationTimer = -1;
     }
+    if (this.vpnRetryTimer !== -1) {
+      clearTimeout(this.vpnRetryTimer);
+      this.vpnRetryTimer = -1;
+    }
+    this.pendingVPNStatus = undefined;
     if (this.commandSubscriber !== undefined) {
       commonEventManager.unsubscribe(this.commandSubscriber);
       this.commandSubscriber = undefined;
@@ -189,14 +218,37 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     this.destroyConnection();
   }
 
-  private logTailscaleStatus(): void {
-    const statusJSON: string = nativeBridge.getTailscaleStatus();
-    const statusChanged: boolean = statusJSON !== this.lastStatus;
-    this.lastStatus = statusJSON;
+  private async watchTailscaleStatus(): Promise<void> {
+    if (!this.watchingStatus) {
+      return;
+    }
+    try {
+      const statusJSON: string = await nativeBridge.waitTailscaleStatus(this.statusSequence, 60000);
+      if (!this.watchingStatus) {
+        return;
+      }
+      this.handleTailscaleStatus(statusJSON);
+      void this.watchTailscaleStatus();
+    } catch (error) {
+      const waitError = error as Error;
+      hilog.error(DOMAIN, TAG, 'Status event wait failed: %{public}s', waitError.message);
+      if (this.watchingStatus && this.statusWatchRetryTimer === -1) {
+        this.statusWatchRetryTimer = setTimeout((): void => {
+          this.statusWatchRetryTimer = -1;
+          void this.watchTailscaleStatus();
+        }, 5000);
+      }
+    }
+  }
+
+  private handleTailscaleStatus(statusJSON: string): void {
     try {
       const status = JSON.parse(statusJSON) as CoreStatus;
+      this.statusSequence = Math.max(this.statusSequence, status.sequence ?? 0);
       const tailscaleIPs: Array<string> = status.tailscaleIPs ?? [];
-      if (statusChanged) {
+      const stateSummary: string = `${status.backendState}|${tailscaleIPs.join(',')}`;
+      if (stateSummary !== this.lastStateSummary) {
+        this.lastStateSummary = stateSummary;
         hilog.info(DOMAIN, TAG, 'Tailscale state %{public}s, IPs %{public}s',
           status.backendState, tailscaleIPs.join(','));
       }
@@ -232,8 +284,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   }
 
   private reconfigureTunIfNeeded(status: CoreStatus): void {
-    if (this.reconfiguringTun || status.vpn === undefined ||
-      status.vpn.generation <= this.appliedVpnGeneration) {
+    if (status.vpn === undefined || status.vpn.generation <= this.appliedVpnGeneration) {
       return;
     }
     let hasIPv4Address: boolean = false;
@@ -246,26 +297,65 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     if (!hasIPv4Address) {
       return;
     }
+    const vpnStatus: CoreVPNStatus = this.cloneVPNStatus(status.vpn);
+    if (this.reconfiguringTun) {
+      if (this.pendingVPNStatus === undefined || vpnStatus.generation > this.pendingVPNStatus.generation) {
+        this.pendingVPNStatus = vpnStatus;
+      }
+      return;
+    }
+    if (this.vpnRetryTimer !== -1) {
+      clearTimeout(this.vpnRetryTimer);
+      this.vpnRetryTimer = -1;
+    }
     this.reconfigureTun(status.vpn.addresses ?? [], status.vpn.routes ?? [],
       status.vpn.dnsServers ?? [], status.vpn.searchDomains ?? [], status.vpn.generation, true);
   }
 
   private async reconfigureTun(addresses: Array<string>, routes: Array<string>, dnsServers: Array<string>,
     searchDomains: Array<string>, generation: number, stabilize: boolean): Promise<void> {
-    if (this.connection === undefined) {
+    if (this.destroying) {
       return;
     }
+    let configured: boolean = false;
     this.reconfiguringTun = true;
     try {
-      await this.connection.destroy();
-      this.connection = vpnExtension.createVpnConnection(this.context);
-      this.tunFd = await this.connection.create(vpnConfig(addresses, routes, dnsServers, searchDomains));
-      await this.connection.protectProcessNet();
+      const previousConnection: vpnExtension.VpnConnection | undefined = this.connection;
+      if (previousConnection !== undefined) {
+        this.connection = undefined;
+        this.tunFd = -1;
+        try {
+          await previousConnection.destroy();
+        } catch (error) {
+          const destroyError = error as Error;
+          if (!this.destroying && this.connection === undefined) {
+            this.connection = previousConnection;
+          }
+          throw destroyError;
+        }
+      }
+      if (this.destroying) {
+        return;
+      }
+      const nextConnection: vpnExtension.VpnConnection = vpnExtension.createVpnConnection(this.context);
+      this.connection = nextConnection;
+      this.tunFd = await nextConnection.create(vpnConfig(addresses, routes, dnsServers, searchDomains));
+      if (this.destroying) {
+        await this.destroyVPNConnection(nextConnection);
+        return;
+      }
+      await nextConnection.protectProcessNet();
+      if (this.destroying) {
+        await this.destroyVPNConnection(nextConnection);
+        return;
+      }
       const replaceError: string = nativeBridge.replaceTailscaleTunFd(this.tunFd);
       if (replaceError.length > 0) {
         throw new Error(replaceError);
       }
       this.appliedVpnGeneration = generation;
+      this.vpnRetryDelay = 1000;
+      configured = true;
       hilog.info(DOMAIN, TAG,
         'VPN TUN configured with %{public}d addresses, %{public}d routes, %{public}d DNS servers, generation %{public}d',
         addresses.length, routes.length, dnsServers.length, generation);
@@ -290,16 +380,65 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       hilog.error(DOMAIN, TAG, 'Failed to reconfigure VPN TUN: %{public}s', vpnError.message);
     } finally {
       this.reconfiguringTun = false;
+      const pendingStatus: CoreVPNStatus | undefined = this.pendingVPNStatus;
+      this.pendingVPNStatus = undefined;
+      if (pendingStatus !== undefined && pendingStatus.generation > this.appliedVpnGeneration) {
+        this.reconfigureTun(pendingStatus.addresses, pendingStatus.routes, pendingStatus.dnsServers,
+          pendingStatus.searchDomains, pendingStatus.generation, true);
+      } else if (!configured && this.watchingStatus) {
+        this.scheduleVPNRetry({ generation: generation, addresses: addresses, routes: routes,
+          dnsServers: dnsServers, searchDomains: searchDomains });
+      }
     }
+  }
+
+  private scheduleVPNRetry(status: CoreVPNStatus): void {
+    if (this.vpnRetryTimer !== -1) {
+      clearTimeout(this.vpnRetryTimer);
+    }
+    const retryStatus: CoreVPNStatus = this.cloneVPNStatus(status);
+    const retryDelay: number = this.vpnRetryDelay;
+    this.vpnRetryDelay = Math.min(this.vpnRetryDelay * 2, 60000);
+    this.vpnRetryTimer = setTimeout((): void => {
+      this.vpnRetryTimer = -1;
+      // A same-generation retry is required when the delayed stabilization
+      // rebuild destroyed the interface but its replacement creation failed.
+      if (!this.watchingStatus || retryStatus.generation < this.appliedVpnGeneration) {
+        return;
+      }
+      if (this.reconfiguringTun) {
+        if (this.pendingVPNStatus === undefined || retryStatus.generation > this.pendingVPNStatus.generation) {
+          this.pendingVPNStatus = retryStatus;
+        }
+        return;
+      }
+      this.reconfigureTun(retryStatus.addresses, retryStatus.routes, retryStatus.dnsServers,
+        retryStatus.searchDomains, retryStatus.generation, true);
+    }, retryDelay);
+  }
+
+  private cloneVPNStatus(status: CoreVPNStatus): CoreVPNStatus {
+    return {
+      generation: status.generation,
+      addresses: (status.addresses ?? []).slice(),
+      routes: (status.routes ?? []).slice(),
+      dnsServers: (status.dnsServers ?? []).slice(),
+      searchDomains: (status.searchDomains ?? []).slice()
+    };
   }
 
   private async subscribeToCommands(): Promise<void> {
     try {
-      this.commandSubscriber = await commonEventManager.createSubscriber({
+      const subscriber: commonEventManager.CommonEventSubscriber = await commonEventManager.createSubscriber({
         events: [SET_EXIT_NODE_EVENT],
         publisherBundleName: 'com.tailscale.hos'
       });
-      commonEventManager.subscribe(this.commandSubscriber,
+      if (this.destroying) {
+        commonEventManager.unsubscribe(subscriber);
+        return;
+      }
+      this.commandSubscriber = subscriber;
+      commonEventManager.subscribe(subscriber,
         (error: BusinessError, data: commonEventManager.CommonEventData): void => {
           if ((error !== undefined && error !== null) || data.data === undefined) {
             return;
@@ -308,7 +447,6 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
           if (controlError.length > 0) {
             hilog.error(DOMAIN, TAG, 'Failed to select exit node: %{public}s', controlError);
           }
-          this.logTailscaleStatus();
         });
     } catch (error) {
       const subscribeError = error as Error;
@@ -326,9 +464,14 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       acceptDNS: status.acceptDNS,
       error: status.error
     };
+    const publishedStatusJSON: string = JSON.stringify(publishedStatus);
+    if (publishedStatusJSON === this.lastPublishedStatus) {
+      return;
+    }
+    this.lastPublishedStatus = publishedStatusJSON;
     commonEventManager.publish(STATUS_EVENT, {
       bundleName: 'com.tailscale.hos',
-      data: JSON.stringify(publishedStatus)
+      data: publishedStatusJSON
     }, (error: BusinessError): void => {
       if (error !== undefined && error !== null) {
         hilog.error(DOMAIN, TAG, 'Failed to publish status: %{public}d', error.code);
@@ -337,17 +480,26 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   }
 
   private async destroyConnection(): Promise<void> {
-    if (this.connection === undefined) {
+    const connection: vpnExtension.VpnConnection | undefined = this.connection;
+    if (connection === undefined) {
       return;
     }
+    this.connection = undefined;
+    this.tunFd = -1;
+    await this.destroyVPNConnection(connection);
+  }
+
+  private async destroyVPNConnection(connection: vpnExtension.VpnConnection): Promise<void> {
     try {
-      await this.connection.destroy();
+      await connection.destroy();
     } catch (error) {
       const vpnError = error as BusinessError;
       hilog.error(DOMAIN, TAG, 'Failed to destroy VPN connection: %{public}s', JSON.stringify(vpnError));
     } finally {
-      this.connection = undefined;
-      this.tunFd = -1;
+      if (this.connection === connection) {
+        this.connection = undefined;
+        this.tunFd = -1;
+      }
     }
   }
 }

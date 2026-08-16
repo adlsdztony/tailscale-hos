@@ -16,6 +16,10 @@ type harmonyTUN struct {
 	mu         sync.RWMutex
 	file       *os.File
 	fd         int
+	wakeRead   int
+	wakeWrite  int
+	readers    int
+	wakeClosed bool
 	events     chan tun.Event
 	closeOnce  sync.Once
 	closed     bool
@@ -27,9 +31,16 @@ func newHarmonyTUNFromFD(fd int) (*harmonyTUN, error) {
 	if err != nil {
 		return nil, err
 	}
+	wakeFDs := []int{-1, -1}
+	if err := unix.Pipe2(wakeFDs, unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("create HarmonyOS TUN wake pipe: %w", err)
+	}
 	device := &harmonyTUN{
 		file:       file,
 		fd:         fd,
+		wakeRead:   wakeFDs[0],
+		wakeWrite:  wakeFDs[1],
 		events:     make(chan tun.Event, 2),
 		generation: 1,
 	}
@@ -59,6 +70,16 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 || len(sizes) == 0 {
 		return 0, nil
 	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	t.readers++
+	t.mu.Unlock()
+	defer t.finishRead()
+
+	maxPackets := min(len(bufs), len(sizes))
 	for {
 		t.mu.RLock()
 		if t.closed {
@@ -66,39 +87,107 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			return 0, os.ErrClosed
 		}
 		fd := t.fd
+		wakeRead := t.wakeRead
 		generation := t.generation
 		t.mu.RUnlock()
 
-		pollFD := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		if _, err := unix.Poll(pollFD, 250); err != nil {
+		pollFDs := []unix.PollFd{
+			{Fd: int32(fd), Events: unix.POLLIN},
+			{Fd: int32(wakeRead), Events: unix.POLLIN},
+		}
+		if _, err := unix.Poll(pollFDs, -1); err != nil {
 			if err == unix.EINTR {
 				continue
 			}
 			return 0, err
 		}
+		if pollFDs[1].Revents != 0 {
+			drainWakeFD(wakeRead)
+		}
 
 		t.mu.RLock()
 		current := !t.closed && t.fd == fd && t.generation == generation
+		if t.closed {
+			t.mu.RUnlock()
+			return 0, os.ErrClosed
+		}
 		if !current {
 			t.mu.RUnlock()
 			continue
 		}
-		if pollFD[0].Revents&unix.POLLIN == 0 {
+		if pollFDs[0].Revents&unix.POLLIN == 0 {
 			t.mu.RUnlock()
+			if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+				return 0, os.ErrClosed
+			}
 			continue
 		}
-		n, err := unix.Read(fd, bufs[0][offset:])
+
+		packets := 0
+		var readErr error
+		for packets < maxPackets {
+			n, err := unix.Read(fd, bufs[packets][offset:])
+			if err == unix.EAGAIN {
+				break
+			}
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+			if n == 0 {
+				break
+			}
+			sizes[packets] = n
+			packets++
+		}
 		t.mu.RUnlock()
-		if err == unix.EAGAIN || err == unix.EINTR {
-			continue
+		if packets > 0 {
+			return packets, readErr
 		}
-		sizes[0] = n
-		if n > 0 {
-			return 1, err
+		if readErr != nil {
+			return 0, readErr
 		}
+	}
+}
+
+func signalWakeFD(fd int) {
+	if fd < 0 {
+		return
+	}
+	_, _ = unix.Write(fd, []byte{1})
+}
+
+func drainWakeFD(fd int) {
+	buffer := make([]byte, 32)
+	for {
+		_, err := unix.Read(fd, buffer)
 		if err != nil {
-			return 0, err
+			return
 		}
+	}
+}
+
+func (t *harmonyTUN) finishRead() {
+	wakeRead := -1
+	wakeWrite := -1
+	t.mu.Lock()
+	t.readers--
+	if t.closed && t.readers == 0 && !t.wakeClosed {
+		t.wakeClosed = true
+		wakeRead = t.wakeRead
+		wakeWrite = t.wakeWrite
+		t.wakeRead = -1
+		t.wakeWrite = -1
+	}
+	t.mu.Unlock()
+	if wakeRead >= 0 {
+		_ = unix.Close(wakeRead)
+	}
+	if wakeWrite >= 0 {
+		_ = unix.Close(wakeWrite)
 	}
 }
 
@@ -115,7 +204,7 @@ func (t *harmonyTUN) Write(bufs [][]byte, offset int) (int, error) {
 	for _, buf := range bufs {
 		if _, err := unix.Write(t.fd, buf[offset:]); err != nil {
 			if err == unix.EAGAIN {
-				return len(bufs), nil
+				return written, nil
 			}
 			return written, err
 		}
@@ -133,14 +222,33 @@ func (t *harmonyTUN) Events() <-chan tun.Event { return t.events }
 func (t *harmonyTUN) Close() error {
 	var err error
 	t.closeOnce.Do(func() {
+		wakeRead := -1
+		wakeWrite := -1
+		wakeSignal := -1
 		t.mu.Lock()
 		t.closed = true
 		file := t.file
 		t.file = nil
 		t.fd = -1
+		if t.readers == 0 && !t.wakeClosed {
+			t.wakeClosed = true
+			wakeRead = t.wakeRead
+			wakeWrite = t.wakeWrite
+			t.wakeRead = -1
+			t.wakeWrite = -1
+		} else {
+			wakeSignal = t.wakeWrite
+		}
 		t.mu.Unlock()
+		signalWakeFD(wakeSignal)
 		if file != nil {
 			err = file.Close()
+		}
+		if wakeRead >= 0 {
+			_ = unix.Close(wakeRead)
+		}
+		if wakeWrite >= 0 {
+			_ = unix.Close(wakeWrite)
 		}
 		select {
 		case t.events <- tun.EventDown:
@@ -167,7 +275,9 @@ func (t *harmonyTUN) ReplaceFD(fd int) error {
 	t.file = file
 	t.fd = fd
 	t.generation++
+	wakeWrite := t.wakeWrite
 	t.mu.Unlock()
+	signalWakeFD(wakeWrite)
 	if oldFile != nil {
 		oldFile.Close()
 	}
@@ -178,6 +288,6 @@ func (t *harmonyTUN) ReplaceFD(fd int) error {
 	return nil
 }
 
-func (t *harmonyTUN) BatchSize() int { return 1 }
+func (t *harmonyTUN) BatchSize() int { return 16 }
 
 var _ tun.Device = (*harmonyTUN)(nil)

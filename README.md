@@ -15,9 +15,11 @@ and embeds the upstream Tailscale Go networking core.
 - Direct link to HarmonyOS application startup management
 - System status bar icon with hide-to-tray behavior
 - System light and dark color modes
+- Event-driven, low-wakeup background operation
 - ARM64 HarmonyOS PC support
 
-The first beta was tested on a physical ARM64 HarmonyOS PC running API 26.
+The current `v1.0.0-beta.2` build was tested on a physical ARM64 HarmonyOS PC
+running API 26 with the official Tailscale `v1.102.2` core.
 Traffic remains connected after the main window is closed, and the system
 status bar item can restore or exit the application.
 
@@ -27,7 +29,7 @@ The beta HAP is developer-signed. The target HarmonyOS PC must be in developer
 mode and accepted by the signing profile.
 
 ```powershell
-hdc install -r .\tailscale-hos-v1.0.0-beta.1-arm64.hap
+hdc install -r .\tailscale-hos-v1.0.0-beta.2-arm64.hap
 ```
 
 Open **Tailscale HOS**. The VPN starts automatically; complete login in the
@@ -82,6 +84,7 @@ Maintainer documentation is organized under [`docs/`](docs/README.md):
 - [System architecture](docs/architecture.md)
 - [HarmonyOS VPN, routing, and DNS](docs/vpn-and-routing.md)
 - [Go core and native bridge](docs/go-core.md)
+- [Power and stability](docs/power-and-stability.md)
 - [Patched Go 1.26.6 toolchain](docs/patched-go-toolchain.md)
 - [Build, deployment, and release](docs/build-and-release.md)
 - [Maintenance and troubleshooting](docs/maintenance.md)

@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <cstdint>
 #include <string>
 
 #include <hilog/log.h>
@@ -13,6 +14,7 @@ using GoVersionFn = char *(*)();
 using GoProbeTunFdFn = int (*)(int);
 using GoStartFn = char *(*)(int, const char *, const char *, int);
 using GoStatusFn = char *(*)();
+using GoWaitStatusFn = char *(*)(unsigned long long, int);
 using GoReplaceTunFdFn = char *(*)(int);
 using GoSetExitNodeFn = char *(*)(const char *);
 using GoStopFn = void (*)();
@@ -24,6 +26,7 @@ struct GoApi {
     GoProbeTunFdFn probeTunFd = nullptr;
     GoStartFn start = nullptr;
     GoStatusFn status = nullptr;
+    GoWaitStatusFn waitStatus = nullptr;
     GoReplaceTunFdFn replaceTunFd = nullptr;
     GoSetExitNodeFn setExitNode = nullptr;
     GoStopFn stop = nullptr;
@@ -50,12 +53,13 @@ GoApi &GetGoApi() {
     api.probeTunFd = reinterpret_cast<GoProbeTunFdFn>(dlsym(api.handle, "HosTailscaleProbeTunFd"));
     api.start = reinterpret_cast<GoStartFn>(dlsym(api.handle, "HosTailscaleStart"));
     api.status = reinterpret_cast<GoStatusFn>(dlsym(api.handle, "HosTailscaleStatus"));
+    api.waitStatus = reinterpret_cast<GoWaitStatusFn>(dlsym(api.handle, "HosTailscaleWaitStatus"));
     api.replaceTunFd = reinterpret_cast<GoReplaceTunFdFn>(dlsym(api.handle, "HosTailscaleReplaceTunFd"));
     api.setExitNode = reinterpret_cast<GoSetExitNodeFn>(dlsym(api.handle, "HosTailscaleSetExitNode"));
     api.stop = reinterpret_cast<GoStopFn>(dlsym(api.handle, "HosTailscaleStop"));
     api.freeValue = reinterpret_cast<GoFreeFn>(dlsym(api.handle, "HosTailscaleFree"));
     if (api.version == nullptr || api.probeTunFd == nullptr || api.start == nullptr ||
-        api.status == nullptr || api.replaceTunFd == nullptr || api.setExitNode == nullptr ||
+        api.status == nullptr || api.waitStatus == nullptr || api.replaceTunFd == nullptr || api.setExitNode == nullptr ||
         api.stop == nullptr || api.freeValue == nullptr) {
         const char *error = dlerror();
         api.error = error == nullptr ? "missing Go bridge symbols" : error;
@@ -175,6 +179,88 @@ napi_value GetTailscaleStatus(napi_env env, napi_callback_info info) {
     return result;
 }
 
+struct WaitStatusWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    uint64_t afterSequence = 0;
+    int32_t timeoutMillis = 60000;
+    std::string statusText;
+    std::string errorText;
+};
+
+void ExecuteWaitStatus(napi_env env, void *data) {
+    auto *work = static_cast<WaitStatusWork *>(data);
+    GoApi &api = GetGoApi();
+    if (!api.error.empty()) {
+        work->errorText = api.error;
+        return;
+    }
+    char *status = api.waitStatus(work->afterSequence, work->timeoutMillis);
+    if (status == nullptr) {
+        work->errorText = "Go status wait returned no data";
+        return;
+    }
+    work->statusText = status;
+    api.freeValue(status);
+}
+
+void CompleteWaitStatus(napi_env env, napi_status status, void *data) {
+    auto *work = static_cast<WaitStatusWork *>(data);
+    if (status == napi_ok && work->errorText.empty()) {
+        napi_value value;
+        napi_create_string_utf8(env, work->statusText.c_str(), NAPI_AUTO_LENGTH, &value);
+        napi_resolve_deferred(env, work->deferred, value);
+    } else {
+        const std::string message = work->errorText.empty() ? "Native status wait failed" : work->errorText;
+        napi_value messageValue;
+        napi_value errorValue;
+        napi_create_string_utf8(env, message.c_str(), NAPI_AUTO_LENGTH, &messageValue);
+        napi_create_error(env, nullptr, messageValue, &errorValue);
+        napi_reject_deferred(env, work->deferred, errorValue);
+    }
+    napi_delete_async_work(env, work->work);
+    delete work;
+}
+
+napi_value WaitTailscaleStatus(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+    int64_t afterSequence = 0;
+    int32_t timeoutMillis = 60000;
+    if (argc != 2 || napi_get_value_int64(env, argv[0], &afterSequence) != napi_ok ||
+        napi_get_value_int32(env, argv[1], &timeoutMillis) != napi_ok || afterSequence < 0 || timeoutMillis < 0) {
+        napi_throw_type_error(env, nullptr, "waitTailscaleStatus expects a sequence and non-negative timeout");
+        return nullptr;
+    }
+
+    auto *work = new WaitStatusWork();
+    work->afterSequence = static_cast<uint64_t>(afterSequence);
+    work->timeoutMillis = timeoutMillis;
+
+    napi_value promise;
+    if (napi_create_promise(env, &work->deferred, &promise) != napi_ok) {
+        delete work;
+        napi_throw_error(env, nullptr, "Unable to create status wait promise");
+        return nullptr;
+    }
+
+    napi_value resourceName;
+    napi_create_string_utf8(env, "TailscaleStatusWait", NAPI_AUTO_LENGTH, &resourceName);
+    if (napi_create_async_work(env, nullptr, resourceName, ExecuteWaitStatus, CompleteWaitStatus,
+                               work, &work->work) != napi_ok ||
+        napi_queue_async_work(env, work->work) != napi_ok) {
+        if (work->work != nullptr) {
+            napi_delete_async_work(env, work->work);
+        }
+        delete work;
+        napi_throw_error(env, nullptr, "Unable to queue native status wait");
+        return nullptr;
+    }
+    return promise;
+}
+
 napi_value ReplaceTailscaleTunFd(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -236,6 +322,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"getDefaultNetId", nullptr, GetDefaultNetId, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startTailscale", nullptr, StartTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getTailscaleStatus", nullptr, GetTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"waitTailscaleStatus", nullptr, WaitTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"replaceTailscaleTunFd", nullptr, ReplaceTailscaleTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setTailscaleExitNode", nullptr, SetTailscaleExitNode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopTailscale", nullptr, StopTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -22,6 +22,7 @@ them with `HosTailscaleFree`.
 | `HosTailscaleProbeTunFd` | Validate that the fd can be duplicated |
 | `HosTailscaleStart` | Duplicate the fd, set underlay ID, and start core |
 | `HosTailscaleStatus` | Return current state as JSON |
+| `HosTailscaleWaitStatus` | Wait for a status sequence change or watchdog timeout |
 | `HosTailscaleReplaceTunFd` | Duplicate and install replacement TUN fd |
 | `HosTailscaleSetExitNode` | Apply stable exit-node ID |
 | `HosTailscaleStop` | Shut down backend, netstack, engine, and netmon |
@@ -65,6 +66,11 @@ If the schema changes, update the ArkTS interfaces in both files. Missing fields
 must remain backward-compatible through defaults because status crosses a
 process boundary.
 
+The status JSON includes a monotonically increasing `sequence`. Upstream IPN
+notifications and router/DNS facade generations advance it. The N-API bridge
+runs the blocking Go wait as asynchronous work, keeping the ArkTS event loop
+free. Peer endpoint churn is ignored unless it changes a field shown by the UI.
+
 ## Network monitor adaptation
 
 Linux route-netlink monitoring is not available to this application.
@@ -84,6 +90,11 @@ access works in an ordinary signed HarmonyOS application.
 
 The build also enables `ts_omit_portmapper`; HarmonyOS does not provide the
 Linux port-mapping environment expected by that subsystem.
+
+Before cross-compiling, `build.ps1` runs upstream `cmd/mkversion` and injects
+the same `longStamp`, `shortStamp`, and Git commit values used by Tailscale's
+distribution builds. A checkout at `v1.102.2` must therefore report
+`1.102.2-teb67e5dcb`, not a plain-`go build` `dev...-dirty` version.
 
 The module has this local replacement:
 
@@ -108,6 +119,8 @@ Treat patch, Go core, dependency, or toolchain changes as release-critical.
 ## Security and logging
 
 `coreLogf` redacts URLs and `tskey-*` values before retaining or printing a
-diagnostic. Preserve this behavior. Interactive AuthURLs are one-time secrets:
+diagnostic. Duplicate messages are suppressed for 30 seconds and routine logs
+are capped at 12 per minute; error and state transitions remain visible.
+Preserve this behavior. Interactive AuthURLs are one-time secrets:
 send them only through the app-scoped event and never add them to release logs,
 screenshots, test fixtures, or Git history.

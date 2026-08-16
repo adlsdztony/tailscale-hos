@@ -2,6 +2,9 @@
 
 ## Invariants
 
+Low power consumption and stability are P0 requirements. A regression in
+either blocks release even when the happy-path connection still works.
+
 Treat these as regression-sensitive:
 
 1. Capture the default underlay network before creating `VpnConnection`.
@@ -14,6 +17,10 @@ Treat these as regression-sensitive:
 8. Keep `RouteAll`, `CorpDNS`, and netstack enabled for Apps/MagicDNS.
 9. Never publish full route snapshots through common events.
 10. Never log auth keys or interactive AuthURLs.
+11. Keep status propagation event-driven; do not restore periodic UI polling.
+12. Keep TUN reads blocking on the wake pipe rather than a timeout.
+13. Queue newer VPN generations during a rebuild and retry failures with
+    bounded exponential backoff.
 
 ## Log tags
 
@@ -102,6 +109,7 @@ Run on a physical HarmonyOS PC after networking changes:
 | Left-click tray | Main window is restored |
 | Tray right-click Exit | UI and VPN processes terminate |
 | Reopen application | State is retained; reconnect starts automatically |
+| 60-second tray-only idle sample | No recurring state spam; UI and VPN CPU remain near idle |
 
 For an Apps regression, record route count and DNS diagnostic fields rather
 than copying the full route list into logs or common events.

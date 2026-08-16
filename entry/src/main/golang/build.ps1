@@ -14,6 +14,7 @@ $output = Join-Path $outputDir 'libtailscale_go.so'
 $tailscaleNetnsLinux = [System.IO.Path]::GetFullPath(
   (Join-Path $PSScriptRoot '..\..\..\..\..\tailscale\net\netns\netns_linux.go'))
 $harmonyNetns = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'overlays\netns_ohos.go'))
+$tailscaleRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $tailscaleNetnsLinux))
 
 if (-not (Test-Path -LiteralPath $clang)) {
   throw "HarmonyOS clang was not found at $clang"
@@ -21,6 +22,32 @@ if (-not (Test-Path -LiteralPath $clang)) {
 if (-not (Test-Path -LiteralPath $tailscaleNetnsLinux) -or -not (Test-Path -LiteralPath $harmonyNetns)) {
   throw 'The Tailscale source tree or HarmonyOS netns overlay is missing'
 }
+
+$hostGoOS = (& $GoCommand env GOHOSTOS).Trim()
+$hostGoArch = (& $GoCommand env GOHOSTARCH).Trim()
+$env:GOOS = $hostGoOS
+$env:GOARCH = $hostGoArch
+$env:CGO_ENABLED = '0'
+$versionOutput = & $GoCommand -C $tailscaleRoot run ./cmd/mkversion
+if ($LASTEXITCODE -ne 0) {
+  throw "Tailscale version detection failed with exit code $LASTEXITCODE"
+}
+$versionValues = @{}
+foreach ($line in $versionOutput) {
+  if ($line -match '^VERSION_(SHORT|LONG|GIT_HASH)="([^"]+)"$') {
+    $versionValues[$Matches[1]] = $Matches[2]
+  }
+}
+foreach ($requiredVersion in @('SHORT', 'LONG', 'GIT_HASH')) {
+  if (-not $versionValues.ContainsKey($requiredVersion)) {
+    throw "Tailscale version detection did not return VERSION_$requiredVersion"
+  }
+}
+$versionLdflags = @(
+  "-X tailscale.com/version.longStamp=$($versionValues['LONG'])"
+  "-X tailscale.com/version.shortStamp=$($versionValues['SHORT'])"
+  "-X tailscale.com/version.gitCommitStamp=$($versionValues['GIT_HASH'])"
+) -join ' '
 
 New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
 
@@ -39,7 +66,7 @@ $overlayJson = @{ Replace = @{ $tailscaleNetnsLinux = $harmonyNetns } } | Conver
 [System.IO.File]::WriteAllText($overlayFile, $overlayJson, [System.Text.UTF8Encoding]::new($false))
 try {
   & $GoCommand -C $PSScriptRoot build -overlay $overlayFile -trimpath -tags ts_omit_portmapper `
-    -buildmode=c-shared -o $output .
+    -ldflags $versionLdflags -buildmode=c-shared -o $output .
   if ($LASTEXITCODE -ne 0) {
     throw "Go build failed with exit code $LASTEXITCODE"
   }
@@ -47,4 +74,4 @@ try {
   Remove-Item -LiteralPath $overlayFile -Force
 }
 
-Write-Host "Built $output"
+Write-Host "Built Tailscale $($versionValues['LONG']) at $output"

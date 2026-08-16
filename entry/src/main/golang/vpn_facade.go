@@ -18,11 +18,16 @@ type vpnSnapshot struct {
 
 type vpnFacade struct {
 	mu           sync.Mutex
+	onChange     func()
 	routerCfg    *router.Config
 	dnsCfg       *dns.OSConfig
 	published    *router.Config
 	publishedDNS *dns.OSConfig
 	snapshot     vpnSnapshot
+}
+
+func newVPNFacade(onChange func()) *vpnFacade {
+	return &vpnFacade{onChange: onChange}
 }
 
 func (v *vpnFacade) Up() error { return nil }
@@ -85,6 +90,9 @@ func (v *vpnFacade) publishLocked() {
 		for _, domain := range v.dnsCfg.SearchDomains {
 			v.snapshot.SearchPaths = append(v.snapshot.SearchPaths, domain.WithoutTrailingDot())
 		}
+	}
+	if v.onChange != nil {
+		v.onChange()
 	}
 }
 

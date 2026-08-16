@@ -63,9 +63,11 @@ the platform behavior is revalidated.
 which are denied to the application. It implements only packet I/O, MTU 1280,
 up/down events, nonblocking operation, and synchronized fd replacement.
 
-The read loop polls for 250 ms so replacement/close can be observed without a
-permanent block. `generation` prevents a read from consuming the wrong fd after
-a concurrent replacement.
+The read loop blocks in `poll()` on both the TUN fd and an internal nonblocking
+wake pipe. Replacement and close signal the pipe, so idle operation has no
+250 ms timeout wakeups. `generation` prevents a read from consuming the wrong
+fd after a concurrent replacement. Up to 16 queued packets are drained per
+read call to reduce syscall and scheduler overhead during bursts.
 
 ## Preventing VPN recursion
 

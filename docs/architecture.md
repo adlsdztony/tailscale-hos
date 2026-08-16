@@ -47,9 +47,10 @@ On the tested PC the application has two relevant process lifetimes:
   connected.
 
 There is no timer whose purpose is to keep the application alive. The status
-bar item and system-managed VPN extension define the lifetime. A two-second
-timer inside the active VPN extension only transfers status/configuration from
-Go to ArkTS.
+bar item and system-managed VPN extension define the lifetime. Status and VPN
+configuration changes wake ArkTS through a blocking native status wait; a
+60-second timeout is only a recovery watchdog and does not publish unchanged
+state to the UI.
 
 ## Startup and window lifecycle
 
@@ -92,10 +93,13 @@ Three app-scoped common events connect the UI and VPN processes:
 | `com.tailscale.hos.STATUS` | VPN to UI | Reduced JSON status and machine list |
 | `com.tailscale.hos.SET_EXIT_NODE` | UI to VPN | Stable node ID, or empty to disable |
 
-The VPN process polls `HosTailscaleStatus` every two seconds. The full Go status
-contains the VPN route/DNS snapshot. Before publishing to the UI it creates a
-reduced `PublishedStatus`; route arrays can contain thousands of App Connector
-host routes and would exceed common-event payload limits.
+The Go backend notification watcher and `vpnFacade` increment a status sequence
+when user-visible state or platform VPN configuration changes.
+`HosTailscaleWaitStatus` blocks a native worker until that sequence advances or
+the watchdog expires. The full Go status contains the VPN route/DNS snapshot.
+Before publishing to the UI, ArkTS creates a reduced, deduplicated
+`PublishedStatus`; route arrays can contain thousands of App Connector host
+routes and would exceed common-event payload limits.
 
 ## Persistent state
 

@@ -2,6 +2,7 @@
 /oh_modules
 /local.properties
 /build-profile.local-signing.json5
+/Crash_*.dmp
 /.idea
 **/build
 /.hvigor

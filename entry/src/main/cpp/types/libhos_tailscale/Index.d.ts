@@ -4,6 +4,7 @@ export interface HosTailscaleNative {
   getDefaultNetId(): number;
   startTailscale(fd: number, stateDir: string, authKey: string, underlayNetId: number): string;
   getTailscaleStatus(): string;
+  waitTailscaleStatus(afterSequence: number, timeoutMillis: number): Promise<string>;
   replaceTailscaleTunFd(fd: number): string;
   setTailscaleExitNode(stableId: string): string;
   stopTailscale(): void;
@@ -14,6 +15,7 @@ export const probeTunFd: (fd: number) => boolean;
 export const getDefaultNetId: () => number;
 export const startTailscale: (fd: number, stateDir: string, authKey: string, underlayNetId: number) => string;
 export const getTailscaleStatus: () => string;
+export const waitTailscaleStatus: (afterSequence: number, timeoutMillis: number) => Promise<string>;
 export const replaceTailscaleTunFd: (fd: number) => string;
 export const setTailscaleExitNode: (stableId: string) => string;
 export const stopTailscale: () => void;

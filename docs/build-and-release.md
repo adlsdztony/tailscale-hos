@@ -54,6 +54,11 @@ entry/libs/arm64-v8a/libtailscale_go.so
 entry/libs/arm64-v8a/libtailscale_go.h
 ```
 
+The script derives version stamps from the sibling Tailscale checkout. For the
+required stable pin, its final line must identify
+`Tailscale 1.102.2-teb67e5dcb`. Treat a `dev` version in device HostInfo logs as
+a release blocker.
+
 The Go binary embeds VCS metadata, so a rebuild with unchanged Go sources can
 still change its hash after a Git commit. The `.so` is ignored and must never be
 committed; GitHub Releases distribute the packaged HAP instead.

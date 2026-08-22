@@ -22,6 +22,7 @@ flowchart TB
     Backend["LocalBackend + wgengine + netstack"]
     TS["Tailscale control / DERP / peers"]
     Underlay["Captured physical network"]
+    NetEvents["HarmonyOS non-VPN network callbacks"]
 
     User --> UI
     User --> Platform
@@ -34,6 +35,8 @@ flowchart TB
     Backend <-->|packet I/O| Platform
     Backend <-->|bound transport sockets| Underlay
     Underlay <--> TS
+    NetEvents -->|available / lost / properties| VPN
+    VPN -->|major network-change event| Backend
 ```
 
 ## Runtime processes
@@ -49,7 +52,7 @@ On the tested PC the application has two relevant process lifetimes:
 There is no timer whose purpose is to keep the application alive. The status
 bar item and system-managed VPN extension define the lifetime. Status and VPN
 configuration changes wake ArkTS through a blocking native status wait; a
-60-second timeout is only a recovery watchdog and does not publish unchanged
+300-second timeout is only a recovery watchdog and does not publish unchanged
 state to the UI.
 
 ## Startup and window lifecycle
@@ -77,7 +80,7 @@ color mode can be followed without rebuilding the page.
 | --- | --- | --- |
 | `EntryAbility` | Window lifecycle, startup launch handling, tray registration, hide/show | VPN or Go state |
 | `Index.ets` | Rendering, auto-connect, settings link, copy actions, connect/disconnect, exit-node command | Full route arrays or TUN fd |
-| `TailscaleVpnAbility` | Platform VPN, underlay capture, Go lifecycle, config reconciliation | Tailscale protocol logic |
+| `TailscaleVpnAbility` | Platform VPN, underlay monitoring, Go lifecycle, config reconciliation | Tailscale protocol logic |
 | C++ N-API bridge | Type conversion, dynamic symbol loading, C string release | Long-lived network state |
 | Go core | Tailscale backend, engine, netstack, peer/control state | HarmonyOS UI/window APIs |
 | `vpnFacade` | Convert upstream router/DNS callbacks to snapshots | Direct HarmonyOS API calls |

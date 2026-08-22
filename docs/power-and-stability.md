@@ -18,12 +18,15 @@ together. They are engineering estimates, not battery-life claims.
 
 | Change | Idle or workload effect | Estimated reduction |
 | --- | --- | --- |
-| IPN/facade sequence notifications plus blocking native wait | Replaces status construction and JSON transfer every 2 seconds with change events and one 60-second watchdog | About 96.7% fewer watchdog status snapshots while unchanged; commonly 96-99% less status-path work |
+| IPN/facade sequence notifications plus blocking native wait | Replaces status construction and JSON transfer every 2 seconds with change events and one 300-second watchdog | About 99.3% fewer watchdog status snapshots while unchanged; the longer watchdog is 80% fewer fixed wakeups than the previous 60-second interval |
 | Deduplicated reduced common-event status | Avoids cross-process IPC and UI observation when backend state, peers, IPs, and exit node are unchanged | 100% of unchanged periodic status IPC; workload-dependent overall |
 | Blocking TUN poll plus wake pipe | Removes the 250 ms timeout formerly used to notice fd replacement and close | Removes 240 timeout wakeups per minute per blocked read, effectively about 99% of adapter-generated idle read wakeups |
 | TUN batch size 16 | Drains queued packets in one device call and lets wireguard-go process batches | Up to 93.75% fewer read calls for a full 16-packet burst; typically 20-70% under bursty traffic and no idle benefit |
 | Log redaction, duplicate suppression, and routine cap | Prevents repeated control/netmap diagnostics from continually writing system logs | Commonly 70-95% fewer log writes during noisy reconnect or map updates; critical errors remain available |
 | VPN generation queue and exponential retry | Prevents a newer router/DNS snapshot from being lost during `VpnConnection` replacement; retries from 1 second up to 60 seconds | No steady-state wakeup; prolonged failures settle at at most one retry per minute |
+| Event-driven physical-network monitor | Rebinds upstream control, DERP, and magicsock only after HarmonyOS reports availability, loss, or a material property change | No steady-state polling; eliminates all periodic underlay probes and bounds a resume burst to one coalesced event |
+| Offline retry suspension | Cancels VPN reconstruction and stabilization timers while no non-VPN Internet network exists | 100% of adapter-owned VPN retry wakeups during confirmed offline/suspend periods |
+| Invalid-TUN recovery wait | Keeps wireguard-go's reader alive while HarmonyOS has invalidated the old fd and drops writes until a replacement arrives | Prevents a permanent engine failure and avoids an unbounded per-packet error loop; no normal-idle overhead |
 | Semantic ArkTS logging and status dedupe | Logs state only when state/IP changes and DNS only when its snapshot changes | Eliminates unchanged once-per-watchdog state lines; while idle, the diagnostic summary remains at most once per watchdog |
 
 ## Stability mechanisms
@@ -34,6 +37,18 @@ together. They are engineering estimates, not battery-life claims.
   blocked native status wait before resources are closed.
 - TUN replacement signals the wake pipe and uses a generation check before
   reading, preventing an old fd from being consumed after a rebuild.
+- A TUN `POLLHUP`, `POLLERR`, or read/write failure marks only that fd
+  generation invalid. The reader blocks on the wake pipe until ArkTS installs
+  a replacement, so wireguard-go does not permanently close the engine.
+- HarmonyOS `NetConnection` callbacks track Internet-capable non-VPN networks.
+  A one-second coalescing window absorbs `lost`/`available` bursts, including
+  the same network ID being reused after suspend.
+- Each confirmed underlay transition updates the socket-binding network ID and
+  injects an upstream major netmon event. This closes stale control sockets and
+  rebinds magicsock and DERP without Linux route-netlink or periodic polling.
+- When all physical underlays are unavailable, VPN retries and stabilization
+  are suspended. Availability performs one TUN recovery using the latest
+  router/DNS snapshot.
 - A router/DNS generation received during platform VPN reconstruction is kept
   as the pending generation and applied immediately afterward.
 - Failed VPN reconstruction uses exponential backoff capped at 60 seconds. A
@@ -65,6 +80,27 @@ and responded, and `chatgpt.com` completed TLS through the configured App
 Connector. The user separately verified SSH and ChatGPT traffic. Exit-node
 selection changed the platform route count from 1,772 to 1,775; disabling it
 returned to 1,772 and Apps continued to work.
+
+After the suspend/resume recovery changes, a second tray-only sample was taken
+on 2026-08-22 with the same device and `CLK_TCK=100`:
+
+| Process | 45-second CPU time | Single-core CPU | Context switches |
+| --- | ---: | ---: | ---: |
+| UI / status bar | 1 tick | 0.022% | 19 voluntary, 1 involuntary |
+| VPN / Go core | 4 ticks | 0.089% | 21 voluntary, 0 involuntary |
+
+Normalized against the earlier VPN sample, this observation is about 59% less
+single-core CPU. It is a short idle sample, not a battery-life guarantee. A
+20-second `power-shell suspend`/`wakeup` cycle retained both process IDs and the
+assigned TUN address; MagicDNS responded immediately afterward and
+`chatgpt.com:443` completed a TLS handshake. That cycle retained Wi-Fi and did
+not exercise the separate `netLost` branch. A subsequent Wi-Fi off/on test did:
+the physical network moved from ID 100 to offline and then ID 112. The same VPN
+process rebound without a manual reconnect, ran one recovery plus its required
+stabilization pass, and restored MagicDNS and the ChatGPT TLS path. A 45-second
+sample taken immediately after that recovery used 19 VPN CPU ticks (0.422% of
+one core, or about 0.047% of nine-core capacity), with 21 voluntary and zero
+involuntary context switches. No further underlay or TUN rebuild logs occurred.
 
 ## Release validation
 

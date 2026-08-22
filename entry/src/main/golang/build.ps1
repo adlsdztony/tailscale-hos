@@ -15,11 +15,17 @@ $tailscaleNetnsLinux = [System.IO.Path]::GetFullPath(
   (Join-Path $PSScriptRoot '..\..\..\..\..\tailscale\net\netns\netns_linux.go'))
 $harmonyNetns = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'overlays\netns_ohos.go'))
 $tailscaleRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $tailscaleNetnsLinux))
+$tailscaleExternalNetmon = [System.IO.Path]::GetFullPath(
+  (Join-Path $tailscaleRoot 'net\netmon\external_ohos.go'))
+$harmonyExternalNetmon = [System.IO.Path]::GetFullPath(
+  (Join-Path $PSScriptRoot 'overlays\netmon_external_ohos.go'))
 
 if (-not (Test-Path -LiteralPath $clang)) {
   throw "HarmonyOS clang was not found at $clang"
 }
-if (-not (Test-Path -LiteralPath $tailscaleNetnsLinux) -or -not (Test-Path -LiteralPath $harmonyNetns)) {
+if (-not (Test-Path -LiteralPath $tailscaleNetnsLinux) -or
+    -not (Test-Path -LiteralPath $harmonyNetns) -or
+    -not (Test-Path -LiteralPath $harmonyExternalNetmon)) {
   throw 'The Tailscale source tree or HarmonyOS netns overlay is missing'
 }
 
@@ -62,7 +68,10 @@ $env:CGO_LDFLAGS = "--target=aarch64-linux-ohos --sysroot=$sysroot -Wl,--gc-sect
 $env:CGO_LDFLAGS_ALLOW = '.*'
 
 $overlayFile = [System.IO.Path]::GetTempFileName()
-$overlayJson = @{ Replace = @{ $tailscaleNetnsLinux = $harmonyNetns } } | ConvertTo-Json -Depth 3
+$overlayJson = @{ Replace = @{
+    $tailscaleNetnsLinux = $harmonyNetns
+    $tailscaleExternalNetmon = $harmonyExternalNetmon
+  } } | ConvertTo-Json -Depth 3
 [System.IO.File]::WriteAllText($overlayFile, $overlayJson, [System.Text.UTF8Encoding]::new($false))
 try {
   & $GoCommand -C $PSScriptRoot build -overlay $overlayFile -trimpath -tags ts_omit_portmapper `

@@ -24,6 +24,7 @@ them with `HosTailscaleFree`.
 | `HosTailscaleStatus` | Return current state as JSON |
 | `HosTailscaleWaitStatus` | Wait for a status sequence change or watchdog timeout |
 | `HosTailscaleReplaceTunFd` | Duplicate and install replacement TUN fd |
+| `HosTailscaleUpdateUnderlay` | Update socket-binding network ID and publish an upstream major network change |
 | `HosTailscaleSetExitNode` | Apply stable exit-node ID |
 | `HosTailscaleStop` | Shut down backend, netstack, engine, and netmon |
 | `HosTailscaleFree` | Release strings allocated with `C.CString` |
@@ -43,7 +44,7 @@ The initialization order in `startTailscale` is significant:
 
 1. Wrap the duplicated fd in `harmonyTUN`.
 2. Open the persistent `tailscaled.state` store.
-3. Build `tsd.System` and static network monitor.
+3. Build `tsd.System` and the externally driven HarmonyOS network monitor.
 4. Create `vpnFacade` for router and DNS callbacks.
 5. Create the userspace engine and register it with the system.
 6. Create and configure `wgengine/netstack`.
@@ -66,27 +67,33 @@ If the schema changes, update the ArkTS interfaces in both files. Missing fields
 must remain backward-compatible through defaults because status crosses a
 process boundary.
 
-The status JSON includes a monotonically increasing `sequence`. Upstream IPN
-notifications and router/DNS facade generations advance it. The N-API bridge
+The status JSON includes a monotonically increasing `sequence` and a
+`tunNeedsRecovery` flag. Upstream IPN notifications, router/DNS facade
+generations, and an invalid TUN fd advance the sequence. The N-API bridge
 runs the blocking Go wait as asynchronous work, keeping the ArkTS event loop
 free. Peer endpoint churn is ignored unless it changes a field shown by the UI.
 
 ## Network monitor adaptation
 
 Linux route-netlink monitoring is not available to this application.
-`netmon.NewStatic()` and the registered `harmonyInterfaces` getter provide the
-minimum underlay view required by upstream components. The getter discovers a
+`netmon.NewExternal()` and the registered `harmonyInterfaces` getter provide the
+minimum underlay view required by upstream components. HarmonyOS
+`NetConnection` callbacks call `HosTailscaleUpdateUnderlay`; the injected
+overlay publishes an upstream major `ChangeDelta`, causing stale control
+connections to close and magicsock/DERP to rebind. The getter discovers a
 usable local IPv4 address via a protected UDP dial and exposes a synthetic
-`harmony-underlay` interface.
+`harmony-underlay` interface. No Linux netlink goroutine or time-jump polling
+timer is started.
 
 Do not restore the normal Linux netmon without first proving that route-netlink
 access works in an ordinary signed HarmonyOS application.
 
 ## Go build overlay
 
-`build.ps1` uses Go's overlay mechanism to replace only Tailscale's
-`netns_linux.go` with the HarmonyOS socket-binding implementation. The upstream
-`tailscale/` checkout remains unmodified.
+`build.ps1` uses Go's overlay mechanism to replace Tailscale's
+`netns_linux.go` with the HarmonyOS socket-binding implementation and inject
+`netmon/external_ohos.go`. The upstream `tailscale/` checkout remains
+unmodified.
 
 The build also enables `ts_omit_portmapper`; HarmonyOS does not provide the
 Linux port-mapping environment expected by that subsystem.

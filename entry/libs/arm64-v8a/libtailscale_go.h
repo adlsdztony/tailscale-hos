@@ -95,6 +95,7 @@ extern char* HosTailscaleStart(int fd, char* stateDir, char* authKey, int underl
 extern char* HosTailscaleStatus(void);
 extern char* HosTailscaleWaitStatus(unsigned long long after, int timeoutMillis);
 extern char* HosTailscaleReplaceTunFd(int fd);
+extern char* HosTailscaleUpdateUnderlay(int netID);
 extern char* HosTailscaleSetExitNode(char* stableID);
 extern void HosTailscaleStop(void);
 extern void HosTailscaleFree(char* value);

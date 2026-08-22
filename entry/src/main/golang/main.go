@@ -72,6 +72,14 @@ func HosTailscaleReplaceTunFd(fd C.int) *C.char {
 	return C.CString("")
 }
 
+//export HosTailscaleUpdateUnderlay
+func HosTailscaleUpdateUnderlay(netID C.int) *C.char {
+	if err := updateTailscaleUnderlay(int(netID)); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
+}
+
 //export HosTailscaleSetExitNode
 func HosTailscaleSetExitNode(stableID *C.char) *C.char {
 	if err := setTailscaleExitNode(C.GoString(stableID)); err != nil {

@@ -13,20 +13,23 @@ import (
 // processes. VpnConnection already configured the interface and owns its
 // platform lifecycle; the Go core only needs packet I/O over the supplied fd.
 type harmonyTUN struct {
-	mu         sync.RWMutex
-	file       *os.File
-	fd         int
-	wakeRead   int
-	wakeWrite  int
-	readers    int
-	wakeClosed bool
-	events     chan tun.Event
-	closeOnce  sync.Once
-	closed     bool
-	generation uint64
+	mu                sync.RWMutex
+	file              *os.File
+	fd                int
+	wakeRead          int
+	wakeWrite         int
+	readers           int
+	wakeClosed        bool
+	needsRecovery     bool
+	invalidGeneration uint64
+	onInvalid         func()
+	events            chan tun.Event
+	closeOnce         sync.Once
+	closed            bool
+	generation        uint64
 }
 
-func newHarmonyTUNFromFD(fd int) (*harmonyTUN, error) {
+func newHarmonyTUNFromFD(fd int, onInvalid func()) (*harmonyTUN, error) {
 	file, err := prepareHarmonyTUNFile(fd)
 	if err != nil {
 		return nil, err
@@ -41,6 +44,7 @@ func newHarmonyTUNFromFD(fd int) (*harmonyTUN, error) {
 		fd:         fd,
 		wakeRead:   wakeFDs[0],
 		wakeWrite:  wakeFDs[1],
+		onInvalid:  onInvalid,
 		events:     make(chan tun.Event, 2),
 		generation: 1,
 	}
@@ -99,7 +103,10 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			if err == unix.EINTR {
 				continue
 			}
-			return 0, err
+			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+				return 0, waitErr
+			}
+			continue
 		}
 		if pollFDs[1].Revents != 0 {
 			drainWakeFD(wakeRead)
@@ -115,11 +122,15 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			t.mu.RUnlock()
 			continue
 		}
+		if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			t.mu.RUnlock()
+			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+				return 0, waitErr
+			}
+			continue
+		}
 		if pollFDs[0].Revents&unix.POLLIN == 0 {
 			t.mu.RUnlock()
-			if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
-				return 0, os.ErrClosed
-			}
 			continue
 		}
 
@@ -145,10 +156,69 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		}
 		t.mu.RUnlock()
 		if packets > 0 {
-			return packets, readErr
+			if readErr != nil {
+				t.markInvalid(generation)
+			}
+			return packets, nil
 		}
 		if readErr != nil {
-			return 0, readErr
+			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+				return 0, waitErr
+			}
+		}
+	}
+}
+
+func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int) error {
+	notify := false
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return os.ErrClosed
+	}
+	if t.generation != generation {
+		t.mu.Unlock()
+		return nil
+	}
+	if !t.needsRecovery || t.invalidGeneration != generation {
+		t.needsRecovery = true
+		t.invalidGeneration = generation
+		notify = true
+	}
+	onInvalid := t.onInvalid
+	t.mu.Unlock()
+	if notify && onInvalid != nil {
+		onInvalid()
+	}
+
+	for {
+		pollFD := []unix.PollFd{{Fd: int32(wakeRead), Events: unix.POLLIN}}
+		if _, err := unix.Poll(pollFD, -1); err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			t.mu.RLock()
+			closed := t.closed
+			changed := t.generation != generation
+			t.mu.RUnlock()
+			if closed {
+				return os.ErrClosed
+			}
+			if changed {
+				return nil
+			}
+			continue
+		}
+		drainWakeFD(wakeRead)
+		t.mu.RLock()
+		closed := t.closed
+		changed := t.generation != generation
+		t.mu.RUnlock()
+		if closed {
+			return os.ErrClosed
+		}
+		if changed {
+			return nil
 		}
 	}
 }
@@ -196,21 +266,55 @@ func (t *harmonyTUN) Write(bufs [][]byte, offset int) (int, error) {
 		return 0, nil
 	}
 	t.mu.RLock()
-	defer t.mu.RUnlock()
 	if t.closed {
+		t.mu.RUnlock()
 		return 0, os.ErrClosed
 	}
+	if t.needsRecovery {
+		t.mu.RUnlock()
+		return len(bufs), nil
+	}
+	fd := t.fd
+	generation := t.generation
 	written := 0
 	for _, buf := range bufs {
-		if _, err := unix.Write(t.fd, buf[offset:]); err != nil {
+		if _, err := unix.Write(fd, buf[offset:]); err != nil {
 			if err == unix.EAGAIN {
+				t.mu.RUnlock()
 				return written, nil
 			}
-			return written, err
+			t.mu.RUnlock()
+			t.markInvalid(generation)
+			// Packets cannot be delivered until HarmonyOS supplies a replacement
+			// fd. Treat them as dropped to avoid a per-packet error loop.
+			return len(bufs), nil
 		}
 		written++
 	}
+	t.mu.RUnlock()
 	return written, nil
+}
+
+func (t *harmonyTUN) markInvalid(generation uint64) {
+	notify := false
+	t.mu.Lock()
+	if !t.closed && t.generation == generation &&
+		(!t.needsRecovery || t.invalidGeneration != generation) {
+		t.needsRecovery = true
+		t.invalidGeneration = generation
+		notify = true
+	}
+	onInvalid := t.onInvalid
+	t.mu.Unlock()
+	if notify && onInvalid != nil {
+		onInvalid()
+	}
+}
+
+func (t *harmonyTUN) NeedsRecovery() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.needsRecovery
 }
 
 func (t *harmonyTUN) MTU() (int, error) { return 1280, nil }
@@ -275,6 +379,7 @@ func (t *harmonyTUN) ReplaceFD(fd int) error {
 	t.file = file
 	t.fd = fd
 	t.generation++
+	t.needsRecovery = false
 	wakeWrite := t.wakeWrite
 	t.mu.Unlock()
 	signalWakeFD(wakeWrite)

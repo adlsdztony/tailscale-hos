@@ -69,6 +69,37 @@ wake pipe. Replacement and close signal the pipe, so idle operation has no
 fd after a concurrent replacement. Up to 16 queued packets are drained per
 read call to reduce syscall and scheduler overhead during bursts.
 
+If HarmonyOS invalidates the TUN during suspend, returning that error to
+wireguard-go would permanently terminate its read routine. Instead,
+`harmonyTUN` records `tunNeedsRecovery`, wakes the status waiter, and blocks the
+reader only on the wake pipe. Writes are treated as dropped while invalid so a
+busy per-packet error loop cannot form. Installing the next fd clears the flag
+and resumes the existing userspace engine.
+
+## Suspend and physical-network changes
+
+After Go starts, the VPN ability registers a HarmonyOS `NetConnection` for
+networks with both `NET_CAPABILITY_INTERNET` and
+`NET_CAPABILITY_NOT_VPN`. Filtering out VPN networks is essential: reacting to
+`vpn-tun` itself would create a feedback loop.
+
+Availability, loss, capability, and connection-property callbacks are
+deduplicated and coalesced for one second. A same-ID `netAvailable` after the
+three-second initial priming period is treated as a resume event because
+HarmonyOS can reuse a network ID across suspend. On a confirmed transition the
+ability:
+
+1. updates `TS_HARMONY_UNDERLAY_NET_ID` through the native bridge;
+2. publishes a major upstream netmon event so control, DERP, and magicsock
+   discard stale sockets;
+3. schedules one coalesced recovery cycle from the latest router/DNS snapshot
+   when the underlay is available, followed by the required stabilization
+   pass; and
+4. cancels reconstruction and stabilization timers while it is unavailable.
+
+This path is callback-driven. Do not add a recurring network probe or a
+short-interval suspend watchdog.
+
 ## Preventing VPN recursion
 
 Tailscale's control, DERP, and peer transport sockets must use the physical
@@ -78,7 +109,7 @@ The implementation uses both platform mechanisms:
 
 1. Capture `OH_NetConn_GetDefaultNet` before creating the VPN.
 2. Call `VpnConnection.protectProcessNet()` after each VPN creation.
-3. Pass the captured network ID to Go through
+3. Pass the current network ID to Go through
    `TS_HARMONY_UNDERLAY_NET_ID`.
 4. Replace upstream `net/netns/netns_linux.go` at build time with
    `overlays/netns_ohos.go`.

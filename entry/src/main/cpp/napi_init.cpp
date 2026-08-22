@@ -16,6 +16,7 @@ using GoStartFn = char *(*)(int, const char *, const char *, int);
 using GoStatusFn = char *(*)();
 using GoWaitStatusFn = char *(*)(unsigned long long, int);
 using GoReplaceTunFdFn = char *(*)(int);
+using GoUpdateUnderlayFn = char *(*)(int);
 using GoSetExitNodeFn = char *(*)(const char *);
 using GoStopFn = void (*)();
 using GoFreeFn = void (*)(char *);
@@ -28,6 +29,7 @@ struct GoApi {
     GoStatusFn status = nullptr;
     GoWaitStatusFn waitStatus = nullptr;
     GoReplaceTunFdFn replaceTunFd = nullptr;
+    GoUpdateUnderlayFn updateUnderlay = nullptr;
     GoSetExitNodeFn setExitNode = nullptr;
     GoStopFn stop = nullptr;
     GoFreeFn freeValue = nullptr;
@@ -55,11 +57,13 @@ GoApi &GetGoApi() {
     api.status = reinterpret_cast<GoStatusFn>(dlsym(api.handle, "HosTailscaleStatus"));
     api.waitStatus = reinterpret_cast<GoWaitStatusFn>(dlsym(api.handle, "HosTailscaleWaitStatus"));
     api.replaceTunFd = reinterpret_cast<GoReplaceTunFdFn>(dlsym(api.handle, "HosTailscaleReplaceTunFd"));
+    api.updateUnderlay = reinterpret_cast<GoUpdateUnderlayFn>(dlsym(api.handle, "HosTailscaleUpdateUnderlay"));
     api.setExitNode = reinterpret_cast<GoSetExitNodeFn>(dlsym(api.handle, "HosTailscaleSetExitNode"));
     api.stop = reinterpret_cast<GoStopFn>(dlsym(api.handle, "HosTailscaleStop"));
     api.freeValue = reinterpret_cast<GoFreeFn>(dlsym(api.handle, "HosTailscaleFree"));
     if (api.version == nullptr || api.probeTunFd == nullptr || api.start == nullptr ||
-        api.status == nullptr || api.waitStatus == nullptr || api.replaceTunFd == nullptr || api.setExitNode == nullptr ||
+        api.status == nullptr || api.waitStatus == nullptr || api.replaceTunFd == nullptr || api.updateUnderlay == nullptr ||
+        api.setExitNode == nullptr ||
         api.stop == nullptr || api.freeValue == nullptr) {
         const char *error = dlerror();
         api.error = error == nullptr ? "missing Go bridge symbols" : error;
@@ -283,6 +287,28 @@ napi_value ReplaceTailscaleTunFd(napi_env env, napi_callback_info info) {
     return result;
 }
 
+napi_value UpdateTailscaleUnderlay(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+    int32_t netId = -2;
+    GoApi &api = GetGoApi();
+    std::string errorText;
+    if (!api.error.empty()) {
+        errorText = api.error;
+    } else if (argc != 1 || napi_get_value_int32(env, argv[0], &netId) != napi_ok || netId < -1) {
+        errorText = "invalid updateTailscaleUnderlay argument";
+    } else {
+        char *goError = api.updateUnderlay(netId);
+        errorText = goError;
+        api.freeValue(goError);
+    }
+    napi_value result;
+    napi_create_string_utf8(env, errorText.c_str(), NAPI_AUTO_LENGTH, &result);
+    return result;
+}
+
 napi_value SetTailscaleExitNode(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -324,6 +350,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"getTailscaleStatus", nullptr, GetTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"waitTailscaleStatus", nullptr, WaitTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"replaceTailscaleTunFd", nullptr, ReplaceTailscaleTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateTailscaleUnderlay", nullptr, UpdateTailscaleUnderlay, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setTailscaleExitNode", nullptr, SetTailscaleExitNode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopTailscale", nullptr, StopTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

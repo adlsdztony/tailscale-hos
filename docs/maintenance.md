@@ -21,6 +21,10 @@ Treat these as regression-sensitive:
 12. Keep TUN reads blocking on the wake pipe rather than a timeout.
 13. Queue newer VPN generations during a rebuild and retry failures with
     bounded exponential backoff.
+14. Monitor only Internet-capable non-VPN underlays and inject upstream netmon
+    changes from platform callbacks; never poll Linux route netlink.
+15. Keep wireguard-go alive across an invalid TUN fd and pause platform VPN
+    retries while the physical underlay is offline.
 
 ## Log tags
 
@@ -75,6 +79,23 @@ Check the captured network ID, `protectProcessNet`, and the Go netns overlay.
 The strongest signal is an `OH_NetConn_BindSocket` error. Verify the overlay
 replaced the correct upstream `netns_linux.go` path during the Go build.
 
+### Resume shows Running but traffic does not recover
+
+Check for `Physical underlay changed` and a following same-generation VPN TUN
+configuration. Verify the `NetConnection` request includes both INTERNET and
+NOT_VPN capabilities, `HosTailscaleUpdateUnderlay` is present in the generated
+Go ABI, and the external netmon overlay was applied. If the core status reports
+`tunNeedsRecovery`, the old fd must remain blocked rather than returning an
+error to wireguard-go, and ArkTS must install a replacement fd.
+
+### Intermittent background high power
+
+Capture CPU ticks, context switches, and tag-filtered logs while the window is
+hidden. Repeating `Physical underlay changed`, TUN reconstruction, status JSON,
+or socket-bind errors indicate an event or retry loop. Metadata callbacks must
+be signature-deduplicated, network changes coalesced, status waiting left
+blocking for 300 seconds, and VPN retry timers canceled while offline.
+
 ### HAP install fails while VPN is connected
 
 Disconnect through the app, wait for `com.tailscale.hos:vpn` to exit, then
@@ -109,6 +130,8 @@ Run on a physical HarmonyOS PC after networking changes:
 | Left-click tray | Main window is restored |
 | Tray right-click Exit | UI and VPN processes terminate |
 | Reopen application | State is retained; reconnect starts automatically |
+| Suspend and resume with network retained | PIDs remain stable; TUN and traffic recover without reconnecting manually |
+| Resume after Wi-Fi/network-ID change | Underlay is rebound, one coalesced recovery plus stabilization runs, MagicDNS and Apps reconnect |
 | 60-second tray-only idle sample | No recurring state spam; UI and VPN CPU remain near idle |
 
 For an Apps regression, record route count and DNS diagnostic fields rather

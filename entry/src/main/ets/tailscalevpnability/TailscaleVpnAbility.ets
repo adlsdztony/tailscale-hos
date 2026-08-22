@@ -1,7 +1,7 @@
 import { Want } from '@kit.AbilityKit';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
+import { connection, VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import * as nativeBridge from 'libhos_tailscale.so';
 
 const DOMAIN = 0x0000;
@@ -44,6 +44,7 @@ interface CoreStatus {
   error?: string;
   diagnostic?: string;
   dns?: DNSStatus;
+  tunNeedsRecovery: boolean;
 }
 
 interface DNSStatus {
@@ -139,6 +140,18 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private vpnRetryTimer: number = -1;
   private vpnRetryDelay: number = 1000;
   private stabilizationTimer: number = -1;
+  private latestVPNStatus?: CoreVPNStatus;
+  private pendingTunRecovery: boolean = false;
+  private tunRecoveryTimer: number = -1;
+  private underlayMonitor?: connection.NetConnection;
+  private availableUnderlays: Set<number> = new Set<number>();
+  private underlayMetadata: Map<string, string> = new Map<string, string>();
+  private currentUnderlayNetId: number = -1;
+  private underlayMonitorPriming: boolean = true;
+  private underlayPrimingTimer: number = -1;
+  private underlayChangeTimer: number = -1;
+  private pendingUnderlayNetId: number = -2;
+  private pendingUnderlayRebuild: boolean = false;
   private commandSubscriber?: commonEventManager.CommonEventSubscriber;
 
   async onCreate(want: Want): Promise<void> {
@@ -155,6 +168,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       if (underlayNetId < 0) {
         throw new Error('Failed to capture the default underlay network');
       }
+      this.currentUnderlayNetId = underlayNetId;
       this.tunFd = await probeConnection.create(vpnConfig(
         ['10.200.0.1/32'], ['100.64.0.0/10'], [], []));
       if (this.destroying) {
@@ -184,6 +198,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       }
       this.watchingStatus = true;
       void this.watchTailscaleStatus();
+      await this.startUnderlayMonitor();
     } catch (error) {
       const vpnError = error as Error;
       if (!this.destroying) {
@@ -210,6 +225,13 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       this.vpnRetryTimer = -1;
     }
     this.pendingVPNStatus = undefined;
+    this.latestVPNStatus = undefined;
+    this.pendingTunRecovery = false;
+    if (this.tunRecoveryTimer !== -1) {
+      clearTimeout(this.tunRecoveryTimer);
+      this.tunRecoveryTimer = -1;
+    }
+    this.stopUnderlayMonitor();
     if (this.commandSubscriber !== undefined) {
       commonEventManager.unsubscribe(this.commandSubscriber);
       this.commandSubscriber = undefined;
@@ -223,7 +245,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       return;
     }
     try {
-      const statusJSON: string = await nativeBridge.waitTailscaleStatus(this.statusSequence, 60000);
+      const statusJSON: string = await nativeBridge.waitTailscaleStatus(this.statusSequence, 300000);
       if (!this.watchingStatus) {
         return;
       }
@@ -263,6 +285,12 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
           this.lastDNSStatus = dnsStatus;
           hilog.info(DOMAIN, TAG, 'Core DNS status: %{public}s', dnsStatus);
         }
+      }
+      if (status.vpn !== undefined && this.hasIPv4Address(status.vpn)) {
+        this.latestVPNStatus = this.cloneVPNStatus(status.vpn);
+      }
+      if (status.tunNeedsRecovery && this.currentUnderlayNetId >= 0) {
+        this.scheduleTunRecovery(750);
       }
       this.reconfigureTunIfNeeded(status);
       this.publishStatus(status);
@@ -314,7 +342,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
 
   private async reconfigureTun(addresses: Array<string>, routes: Array<string>, dnsServers: Array<string>,
     searchDomains: Array<string>, generation: number, stabilize: boolean): Promise<void> {
-    if (this.destroying) {
+    if (this.destroying || this.currentUnderlayNetId < 0) {
+      if (!this.destroying) {
+        this.pendingTunRecovery = true;
+      }
       return;
     }
     let configured: boolean = false;
@@ -337,6 +368,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       if (this.destroying) {
         return;
       }
+      if (this.currentUnderlayNetId < 0) {
+        this.pendingTunRecovery = true;
+        return;
+      }
       const nextConnection: vpnExtension.VpnConnection = vpnExtension.createVpnConnection(this.context);
       this.connection = nextConnection;
       this.tunFd = await nextConnection.create(vpnConfig(addresses, routes, dnsServers, searchDomains));
@@ -355,6 +390,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       }
       this.appliedVpnGeneration = generation;
       this.vpnRetryDelay = 1000;
+      this.pendingTunRecovery = false;
       configured = true;
       hilog.info(DOMAIN, TAG,
         'VPN TUN configured with %{public}d addresses, %{public}d routes, %{public}d DNS servers, generation %{public}d',
@@ -385,7 +421,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       if (pendingStatus !== undefined && pendingStatus.generation > this.appliedVpnGeneration) {
         this.reconfigureTun(pendingStatus.addresses, pendingStatus.routes, pendingStatus.dnsServers,
           pendingStatus.searchDomains, pendingStatus.generation, true);
-      } else if (!configured && this.watchingStatus) {
+      } else if (!configured && this.watchingStatus && this.currentUnderlayNetId >= 0) {
         this.scheduleVPNRetry({ generation: generation, addresses: addresses, routes: routes,
           dnsServers: dnsServers, searchDomains: searchDomains });
       }
@@ -393,6 +429,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   }
 
   private scheduleVPNRetry(status: CoreVPNStatus): void {
+    if (this.currentUnderlayNetId < 0) {
+      this.pendingTunRecovery = true;
+      return;
+    }
     if (this.vpnRetryTimer !== -1) {
       clearTimeout(this.vpnRetryTimer);
     }
@@ -403,7 +443,8 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       this.vpnRetryTimer = -1;
       // A same-generation retry is required when the delayed stabilization
       // rebuild destroyed the interface but its replacement creation failed.
-      if (!this.watchingStatus || retryStatus.generation < this.appliedVpnGeneration) {
+      if (!this.watchingStatus || this.currentUnderlayNetId < 0 ||
+        retryStatus.generation < this.appliedVpnGeneration) {
         return;
       }
       if (this.reconfiguringTun) {
@@ -425,6 +466,213 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       dnsServers: (status.dnsServers ?? []).slice(),
       searchDomains: (status.searchDomains ?? []).slice()
     };
+  }
+
+  private hasIPv4Address(status: CoreVPNStatus): boolean {
+    for (const prefix of status.addresses ?? []) {
+      if (prefix.indexOf(':') === -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private scheduleTunRecovery(delay: number): void {
+    this.pendingTunRecovery = true;
+    if (this.tunRecoveryTimer !== -1 || this.destroying || this.currentUnderlayNetId < 0) {
+      return;
+    }
+    this.tunRecoveryTimer = setTimeout((): void => {
+      this.tunRecoveryTimer = -1;
+      const status: CoreVPNStatus | undefined = this.latestVPNStatus;
+      if (!this.watchingStatus || this.destroying || this.currentUnderlayNetId < 0 || status === undefined) {
+        return;
+      }
+      if (this.reconfiguringTun) {
+        return;
+      }
+      this.pendingTunRecovery = false;
+      if (this.stabilizationTimer !== -1) {
+        clearTimeout(this.stabilizationTimer);
+        this.stabilizationTimer = -1;
+      }
+      this.reconfigureTun(status.addresses, status.routes, status.dnsServers,
+        status.searchDomains, status.generation, true);
+    }, delay);
+  }
+
+  private async startUnderlayMonitor(): Promise<void> {
+    try {
+      const monitor: connection.NetConnection = connection.createNetConnection({
+        netCapabilities: {
+          networkCap: [connection.NetCap.NET_CAPABILITY_INTERNET,
+            connection.NetCap.NET_CAPABILITY_NOT_VPN],
+          bearerTypes: [connection.NetBearType.BEARER_WIFI,
+            connection.NetBearType.BEARER_ETHERNET,
+            connection.NetBearType.BEARER_CELLULAR]
+        }
+      });
+      this.underlayMonitor = monitor;
+      monitor.on('netAvailable', (handle: connection.NetHandle): void => {
+        this.noteUnderlayAvailable(handle.netId);
+      });
+      monitor.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo): void => {
+        const capabilities: Array<number> = info.netCap.networkCap ?? [];
+        const signature: string = `${info.netCap.bearerTypes.join(',')}|${capabilities.join(',')}`;
+        this.noteUnderlayMetadata(info.netHandle.netId, 'capabilities', signature);
+      });
+      monitor.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo): void => {
+        this.noteUnderlayMetadata(info.netHandle.netId, 'properties', JSON.stringify(info.connectionProperties));
+      });
+      monitor.on('netLost', (handle: connection.NetHandle): void => {
+        this.noteUnderlayLost(handle.netId);
+      });
+      monitor.on('netUnavailable', (): void => {
+        this.availableUnderlays.clear();
+        this.underlayMetadata.clear();
+        this.scheduleUnderlayChange(-1, false);
+      });
+      await new Promise<void>((resolve: () => void, reject: (reason: Error) => void): void => {
+        monitor.register((error: BusinessError): void => {
+          if (error !== undefined && error !== null) {
+            reject(new Error(`network callback registration failed (${error.code})`));
+          } else {
+            resolve();
+          }
+        });
+      });
+      if (this.destroying) {
+        this.stopUnderlayMonitor();
+        return;
+      }
+      this.underlayPrimingTimer = setTimeout((): void => {
+        this.underlayPrimingTimer = -1;
+        this.underlayMonitorPriming = false;
+      }, 3000);
+      hilog.info(DOMAIN, TAG, 'Physical underlay monitor registered');
+    } catch (error) {
+      const monitorError = error as Error;
+      if (!this.destroying) {
+        hilog.error(DOMAIN, TAG, 'Failed to monitor the physical underlay: %{public}s', monitorError.message);
+      }
+      this.stopUnderlayMonitor();
+    }
+  }
+
+  private noteUnderlayAvailable(netId: number): void {
+    if (this.destroying || netId < 0) {
+      return;
+    }
+    this.availableUnderlays.add(netId);
+    if (this.currentUnderlayNetId < 0) {
+      this.scheduleUnderlayChange(netId, true);
+      return;
+    }
+    // HarmonyOS may retain the same network ID across suspend. A fresh
+    // availability callback is still a resume signal and also cancels a
+    // coalesced netLost event for that ID.
+    if (!this.underlayMonitorPriming && netId === this.currentUnderlayNetId) {
+      this.scheduleUnderlayChange(netId, true);
+    }
+  }
+
+  private noteUnderlayMetadata(netId: number, kind: string, signature: string): void {
+    if (this.destroying || netId < 0) {
+      return;
+    }
+    this.availableUnderlays.add(netId);
+    const key: string = `${netId}:${kind}`;
+    const previous: string | undefined = this.underlayMetadata.get(key);
+    this.underlayMetadata.set(key, signature);
+    if (this.currentUnderlayNetId < 0) {
+      this.scheduleUnderlayChange(netId, true);
+      return;
+    }
+    if (!this.underlayMonitorPriming && netId === this.currentUnderlayNetId &&
+      previous !== undefined && previous !== signature) {
+      this.scheduleUnderlayChange(netId, false);
+    }
+  }
+
+  private noteUnderlayLost(netId: number): void {
+    if (this.destroying) {
+      return;
+    }
+    this.availableUnderlays.delete(netId);
+    this.underlayMetadata.delete(`${netId}:capabilities`);
+    this.underlayMetadata.delete(`${netId}:properties`);
+    if (netId !== this.currentUnderlayNetId) {
+      return;
+    }
+    let nextUnderlay: number = -1;
+    for (const candidate of this.availableUnderlays) {
+      nextUnderlay = candidate;
+      break;
+    }
+    if (nextUnderlay >= 0) {
+      this.scheduleUnderlayChange(nextUnderlay, true);
+    } else {
+      this.scheduleUnderlayChange(-1, false);
+    }
+  }
+
+  private scheduleUnderlayChange(netId: number, rebuildTun: boolean): void {
+    this.pendingUnderlayNetId = netId;
+    this.pendingUnderlayRebuild = this.pendingUnderlayRebuild || rebuildTun ||
+      netId !== this.currentUnderlayNetId;
+    if (this.underlayChangeTimer !== -1 || this.destroying) {
+      return;
+    }
+    this.underlayChangeTimer = setTimeout((): void => {
+      this.underlayChangeTimer = -1;
+      const nextNetId: number = this.pendingUnderlayNetId;
+      const shouldRebuild: boolean = this.pendingUnderlayRebuild;
+      this.pendingUnderlayNetId = -2;
+      this.pendingUnderlayRebuild = false;
+      if (this.destroying || nextNetId < -1) {
+        return;
+      }
+      const previousNetId: number = this.currentUnderlayNetId;
+      const updateError: string = nativeBridge.updateTailscaleUnderlay(nextNetId);
+      if (updateError.length > 0) {
+        hilog.error(DOMAIN, TAG, 'Failed to update physical underlay: %{public}s', updateError);
+        return;
+      }
+      this.currentUnderlayNetId = nextNetId;
+      hilog.info(DOMAIN, TAG, 'Physical underlay changed from %{public}d to %{public}d',
+        previousNetId, nextNetId);
+      if (nextNetId >= 0 && shouldRebuild) {
+        this.scheduleTunRecovery(750);
+      } else if (nextNetId < 0) {
+        this.pendingTunRecovery = true;
+        if (this.vpnRetryTimer !== -1) {
+          clearTimeout(this.vpnRetryTimer);
+          this.vpnRetryTimer = -1;
+        }
+        if (this.stabilizationTimer !== -1) {
+          clearTimeout(this.stabilizationTimer);
+          this.stabilizationTimer = -1;
+        }
+      }
+    }, 1000);
+  }
+
+  private stopUnderlayMonitor(): void {
+    if (this.underlayPrimingTimer !== -1) {
+      clearTimeout(this.underlayPrimingTimer);
+      this.underlayPrimingTimer = -1;
+    }
+    if (this.underlayChangeTimer !== -1) {
+      clearTimeout(this.underlayChangeTimer);
+      this.underlayChangeTimer = -1;
+    }
+    this.availableUnderlays.clear();
+    this.underlayMetadata.clear();
+    const monitor: connection.NetConnection | undefined = this.underlayMonitor;
+    this.underlayMonitor = undefined;
+    if (monitor !== undefined) {
+      monitor.unregister((_error: BusinessError): void => {});
+    }
   }
 
   private async subscribeToCommands(): Promise<void> {

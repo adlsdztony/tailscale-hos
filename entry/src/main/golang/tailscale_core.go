@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,18 +47,19 @@ type tailscaleRuntime struct {
 }
 
 type statusResponse struct {
-	Sequence     uint64            `json:"sequence"`
-	BackendState string            `json:"backendState"`
-	AuthURL      string            `json:"authURL,omitempty"`
-	TailscaleIPs []string          `json:"tailscaleIPs"`
-	Machines     []machineResponse `json:"machines"`
-	ExitNodeID   string            `json:"exitNodeID,omitempty"`
-	AcceptRoutes bool              `json:"acceptRoutes"`
-	AcceptDNS    bool              `json:"acceptDNS"`
-	VPN          vpnSnapshot       `json:"vpn"`
-	Error        string            `json:"error,omitempty"`
-	Diagnostic   string            `json:"diagnostic,omitempty"`
-	DNS          dnsStatusResponse `json:"dns"`
+	Sequence         uint64            `json:"sequence"`
+	BackendState     string            `json:"backendState"`
+	AuthURL          string            `json:"authURL,omitempty"`
+	TailscaleIPs     []string          `json:"tailscaleIPs"`
+	Machines         []machineResponse `json:"machines"`
+	ExitNodeID       string            `json:"exitNodeID,omitempty"`
+	AcceptRoutes     bool              `json:"acceptRoutes"`
+	AcceptDNS        bool              `json:"acceptDNS"`
+	VPN              vpnSnapshot       `json:"vpn"`
+	Error            string            `json:"error,omitempty"`
+	Diagnostic       string            `json:"diagnostic,omitempty"`
+	DNS              dnsStatusResponse `json:"dns"`
+	TunNeedsRecovery bool              `json:"tunNeedsRecovery"`
 }
 
 type dnsStatusResponse struct {
@@ -194,7 +196,7 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		os.NewFile(uintptr(tunFD), "vpn-tun").Close()
 		return errors.New("Tailscale core is already running")
 	}
-	tunDev, err := newHarmonyTUNFromFD(tunFD)
+	tunDev, err := newHarmonyTUNFromFD(tunFD, markStatusChanged)
 	if err != nil {
 		return err
 	}
@@ -218,7 +220,10 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 	sys := tsd.NewSystem()
 	sys.Set(stateStore)
 	netmon.RegisterInterfaceGetter(harmonyInterfaces)
-	netMon := netmon.NewStatic()
+	netMon, err := netmon.NewExternal(sys.Bus.Get(), logf)
+	if err != nil {
+		return fmt.Errorf("create HarmonyOS network monitor: %w", err)
+	}
 
 	facade := newVPNFacade(markStatusChanged)
 	dialer := &tsdial.Dialer{Logf: logf}
@@ -346,10 +351,18 @@ func replaceTailscaleTun(tunFD int) error {
 		os.NewFile(uintptr(tunFD), "vpn-tun").Close()
 		return errors.New("Tailscale core is not running")
 	}
-	return coreState.runtime.tun.ReplaceFD(tunFD)
+	if err := coreState.runtime.tun.ReplaceFD(tunFD); err != nil {
+		return err
+	}
+	markStatusChanged()
+	return nil
 }
 
 func harmonyInterfaces() ([]netmon.Interface, error) {
+	netID, err := strconv.Atoi(os.Getenv(harmonyUnderlayNetIDEnv))
+	if err != nil || netID < 0 {
+		return nil, nil
+	}
 	ip := net.IPv4(192, 0, 2, 1)
 	if conn, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
 		if local, ok := conn.LocalAddr().(*net.UDPAddr); ok && local.IP != nil {
@@ -368,6 +381,27 @@ func harmonyInterfaces() ([]netmon.Interface, error) {
 	}}, nil
 }
 
+func updateTailscaleUnderlay(netID int) error {
+	if netID < -1 {
+		return fmt.Errorf("invalid HarmonyOS underlay network ID %d", netID)
+	}
+	if err := os.Setenv(harmonyUnderlayNetIDEnv, strconv.Itoa(netID)); err != nil {
+		return fmt.Errorf("update HarmonyOS underlay network: %w", err)
+	}
+
+	coreState.Lock()
+	runtime := coreState.runtime
+	coreState.Unlock()
+	if runtime == nil {
+		return errors.New("Tailscale core is not running")
+	}
+	if err := netmon.InjectExternalMajorEvent(runtime.netMon); err != nil {
+		return fmt.Errorf("publish HarmonyOS underlay change: %w", err)
+	}
+	markStatusChanged()
+	return nil
+}
+
 func tailscaleStatusJSON() string {
 	sequence := statusSequence.Load()
 	coreState.Lock()
@@ -382,6 +416,7 @@ func tailscaleStatusJSON() string {
 	}
 	if coreState.runtime != nil {
 		status := coreState.runtime.backend.Status()
+		response.TunNeedsRecovery = coreState.runtime.tun.NeedsRecovery()
 		response.BackendState = status.BackendState
 		response.AuthURL = status.AuthURL
 		for _, address := range status.TailscaleIPs {

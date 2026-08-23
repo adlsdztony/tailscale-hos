@@ -27,6 +27,7 @@ together. They are engineering estimates, not battery-life claims.
 | Event-driven physical-network monitor | Rebinds upstream control, DERP, and magicsock only after HarmonyOS reports availability, loss, or a material property change | No steady-state polling; eliminates all periodic underlay probes and bounds a resume burst to one coalesced event |
 | Offline retry suspension | Cancels VPN reconstruction and stabilization timers while no non-VPN Internet network exists | 100% of adapter-owned VPN retry wakeups during confirmed offline/suspend periods |
 | Invalid-TUN recovery wait | Keeps wireguard-go's reader alive while HarmonyOS has invalidated the old fd and drops writes until a replacement arrives | Prevents a permanent engine failure and avoids an unbounded per-packet error loop; no normal-idle overhead |
+| Zero-read and false-readiness guard | Treats a successful zero-byte TUN read as EOF and treats three consecutive readable/EAGAIN cycles as a stale fd | Eliminates the observed 100-140% CPU failure mode; no timer or normal-traffic overhead |
 | Semantic ArkTS logging and status dedupe | Logs state only when state/IP changes and DNS only when its snapshot changes | Eliminates unchanged once-per-watchdog state lines; while idle, the diagnostic summary remains at most once per watchdog |
 
 ## Stability mechanisms
@@ -40,6 +41,15 @@ together. They are engineering estimates, not battery-life claims.
 - A TUN `POLLHUP`, `POLLERR`, or read/write failure marks only that fd
   generation invalid. The reader blocks on the wake pipe until ArkTS installs
   a replacement, so wireguard-go does not permanently close the engine.
+- A successful zero-byte TUN read is EOF, not an empty packet. HarmonyOS can
+  leave a destroyed VPN fd continuously readable while returning zero bytes.
+  Three consecutive readable/EAGAIN results are also treated as an invalid fd,
+  covering false readiness without reacting to one transient race.
+- The recovery flag remains set until `ReplaceFD` succeeds. A recovery timer
+  firing during another reconstruction cannot clear or lose the request.
+- Invalid-fd recovery performs one replacement without recursively scheduling
+  the initial-address stabilization pass. Repeating stabilization from every
+  recovery creates a `VpnConnection` destroy/create chain and recurring wakeups.
 - HarmonyOS `NetConnection` callbacks track Internet-capable non-VPN networks.
   A one-second coalescing window absorbs `lost`/`available` bursts, including
   the same network ID being reused after suspend.
@@ -101,6 +111,32 @@ stabilization pass, and restored MagicDNS and the ChatGPT TLS path. A 45-second
 sample taken immediately after that recovery used 19 VPN CPU ticks (0.422% of
 one core, or about 0.047% of nine-core capacity), with 21 voluntary and zero
 involuntary context switches. No further underlay or TUN rebuild logs occurred.
+
+On 2026-08-23 a Huawei Music background-play workload captured a separate
+failure before this guard existed. `vpn-tun` had disappeared while control and
+magicsock remained alive; remote `tailscale ping` still succeeded but local
+tailnet traffic failed. The VPN process averaged about 139% CPU over roughly
+4.5 hours. A three-second `hiperf` sample attributed 95.6% of CPU-cycle samples
+to the Go `poll` syscall reached from `harmonyTUN.Read`. HarmonyOS reported the
+stale fd as readable and returned zero bytes, so the adapter immediately polled
+again without setting `tunNeedsRecovery`. This incident is the regression case
+for the zero-read liveness guard.
+
+The 2026-08-24 quick regression run kept Huawei Music playing in the background
+through the build, install, and tests. A successful zero-byte read triggered one
+fd recovery; the recovery replacement did not recursively schedule another
+stabilization pass, and the assigned `vpn-tun` remained present afterward. A
+60-second sample while the control connection was still pending used 0.156% of
+one core and added 28 voluntary and zero involuntary context switches. A second
+60-second sample that included MagicDNS, App TLS, and bidirectional tailnet ping
+used 0.876% of one core and added 27 voluntary and zero involuntary switches.
+The Windows tailnet peer received four ordinary ICMP replies, `magic16` replied
+to all three HarmonyOS pings, and `chatgpt.com:443` completed a TLS connection.
+The final installed release candidate then used 0.113% of one core in a quiet
+60-second connected sample, with 27 voluntary and zero involuntary switches;
+no additional TUN rebuild occurred. Its final functional pass also established
+TCP to `magic16:22`. These are short functional samples; the reporter owns the
+longer battery and suspend/resume reproduction run.
 
 ## Release validation
 

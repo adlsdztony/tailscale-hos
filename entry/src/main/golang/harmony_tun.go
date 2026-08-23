@@ -22,14 +22,14 @@ type harmonyTUN struct {
 	wakeClosed        bool
 	needsRecovery     bool
 	invalidGeneration uint64
-	onInvalid         func()
+	onInvalid         func(string)
 	events            chan tun.Event
 	closeOnce         sync.Once
 	closed            bool
 	generation        uint64
 }
 
-func newHarmonyTUNFromFD(fd int, onInvalid func()) (*harmonyTUN, error) {
+func newHarmonyTUNFromFD(fd int, onInvalid func(string)) (*harmonyTUN, error) {
 	file, err := prepareHarmonyTUNFile(fd)
 	if err != nil {
 		return nil, err
@@ -84,6 +84,7 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	defer t.finishRead()
 
 	maxPackets := min(len(bufs), len(sizes))
+	var liveness tunReadLivenessGuard
 	for {
 		t.mu.RLock()
 		if t.closed {
@@ -93,7 +94,15 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		fd := t.fd
 		wakeRead := t.wakeRead
 		generation := t.generation
+		needsRecovery := t.needsRecovery && t.invalidGeneration == generation
 		t.mu.RUnlock()
+		if needsRecovery {
+			if waitErr := t.markInvalidAndWait(generation, wakeRead, "TUN generation is awaiting replacement"); waitErr != nil {
+				return 0, waitErr
+			}
+			liveness.reset()
+			continue
+		}
 
 		pollFDs := []unix.PollFd{
 			{Fd: int32(fd), Events: unix.POLLIN},
@@ -103,7 +112,8 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			if err == unix.EINTR {
 				continue
 			}
-			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+			if waitErr := t.markInvalidAndWait(generation, wakeRead,
+				fmt.Sprintf("TUN poll failed: %v", err)); waitErr != nil {
 				return 0, waitErr
 			}
 			continue
@@ -124,7 +134,8 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		}
 		if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
 			t.mu.RUnlock()
-			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+			if waitErr := t.markInvalidAndWait(generation, wakeRead,
+				fmt.Sprintf("TUN poll reported invalid events %#x", pollFDs[0].Revents)); waitErr != nil {
 				return 0, waitErr
 			}
 			continue
@@ -136,19 +147,18 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 
 		packets := 0
 		var readErr error
+		wouldBlock := false
 		for packets < maxPackets {
 			n, err := unix.Read(fd, bufs[packets][offset:])
 			if err == unix.EAGAIN {
+				wouldBlock = true
 				break
 			}
 			if err == unix.EINTR {
 				continue
 			}
-			if err != nil {
+			if err = normalizeTUNRead(n, err); err != nil {
 				readErr = err
-				break
-			}
-			if n == 0 {
 				break
 			}
 			sizes[packets] = n
@@ -157,19 +167,29 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		t.mu.RUnlock()
 		if packets > 0 {
 			if readErr != nil {
-				t.markInvalid(generation)
+				t.markInvalid(generation, fmt.Sprintf("TUN read failed after packets: %v", readErr))
 			}
 			return packets, nil
 		}
 		if readErr != nil {
-			if waitErr := t.markInvalidAndWait(generation, wakeRead); waitErr != nil {
+			if waitErr := t.markInvalidAndWait(generation, wakeRead,
+				fmt.Sprintf("TUN read failed: %v", readErr)); waitErr != nil {
 				return 0, waitErr
 			}
+			liveness.reset()
+			continue
+		}
+		if wouldBlock && liveness.observeEmptyRead() {
+			if waitErr := t.markInvalidAndWait(generation, wakeRead,
+				"TUN repeatedly became readable without packets"); waitErr != nil {
+				return 0, waitErr
+			}
+			liveness.reset()
 		}
 	}
 }
 
-func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int) error {
+func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int, reason string) error {
 	notify := false
 	t.mu.Lock()
 	if t.closed {
@@ -188,7 +208,7 @@ func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int) error {
 	onInvalid := t.onInvalid
 	t.mu.Unlock()
 	if notify && onInvalid != nil {
-		onInvalid()
+		onInvalid(reason)
 	}
 
 	for {
@@ -207,9 +227,11 @@ func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int) error {
 			if changed {
 				return nil
 			}
-			continue
+			return fmt.Errorf("wait for replacement HarmonyOS TUN fd: %w", err)
 		}
-		drainWakeFD(wakeRead)
+		if pollFD[0].Revents&unix.POLLIN != 0 {
+			drainWakeFD(wakeRead)
+		}
 		t.mu.RLock()
 		closed := t.closed
 		changed := t.generation != generation
@@ -219,6 +241,9 @@ func (t *harmonyTUN) markInvalidAndWait(generation uint64, wakeRead int) error {
 		}
 		if changed {
 			return nil
+		}
+		if pollFD[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return fmt.Errorf("HarmonyOS TUN wake pipe became invalid (events %#x)", pollFD[0].Revents)
 		}
 	}
 }
@@ -284,7 +309,7 @@ func (t *harmonyTUN) Write(bufs [][]byte, offset int) (int, error) {
 				return written, nil
 			}
 			t.mu.RUnlock()
-			t.markInvalid(generation)
+			t.markInvalid(generation, fmt.Sprintf("TUN write failed: %v", err))
 			// Packets cannot be delivered until HarmonyOS supplies a replacement
 			// fd. Treat them as dropped to avoid a per-packet error loop.
 			return len(bufs), nil
@@ -295,7 +320,7 @@ func (t *harmonyTUN) Write(bufs [][]byte, offset int) (int, error) {
 	return written, nil
 }
 
-func (t *harmonyTUN) markInvalid(generation uint64) {
+func (t *harmonyTUN) markInvalid(generation uint64, reason string) {
 	notify := false
 	t.mu.Lock()
 	if !t.closed && t.generation == generation &&
@@ -307,7 +332,7 @@ func (t *harmonyTUN) markInvalid(generation uint64) {
 	onInvalid := t.onInvalid
 	t.mu.Unlock()
 	if notify && onInvalid != nil {
-		onInvalid()
+		onInvalid(reason)
 	}
 }
 

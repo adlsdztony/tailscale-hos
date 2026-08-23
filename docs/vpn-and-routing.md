@@ -76,6 +76,19 @@ reader only on the wake pipe. Writes are treated as dropped while invalid so a
 busy per-packet error loop cannot form. Installing the next fd clears the flag
 and resumes the existing userspace engine.
 
+HarmonyOS does not always report a destroyed VPN fd with `POLLHUP` or an error.
+It can report `POLLIN` and then return a successful zero-byte read. That is EOF
+and must enter the same recovery wait. The adapter also accepts at most two
+consecutive `POLLIN`/`EAGAIN` races; the third marks the generation invalid.
+This threshold prevents an OS false-readiness condition from spinning while
+tolerating a transient readiness race. There is no sleep or periodic timer in
+the normal read path.
+
+An invalid-fd recovery replacement does not schedule the delayed stabilization
+pass again. Stabilization belongs to the initial probe-to-assigned-address
+transition; recursively applying it during recovery causes every replacement
+to destroy its predecessor and can prevent a durable `vpn-tun` from surviving.
+
 ## Suspend and physical-network changes
 
 After Go starts, the VPN ability registers a HarmonyOS `NetConnection` for

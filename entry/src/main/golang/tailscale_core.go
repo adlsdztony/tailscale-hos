@@ -196,7 +196,10 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		os.NewFile(uintptr(tunFD), "vpn-tun").Close()
 		return errors.New("Tailscale core is already running")
 	}
-	tunDev, err := newHarmonyTUNFromFD(tunFD, markStatusChanged)
+	tunDev, err := newHarmonyTUNFromFD(tunFD, func(reason string) {
+		coreLogf("TUN fd requires platform recovery: %s", reason)
+		markStatusChanged()
+	})
 	if err != nil {
 		return err
 	}

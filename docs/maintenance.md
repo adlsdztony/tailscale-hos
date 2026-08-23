@@ -25,6 +25,10 @@ Treat these as regression-sensitive:
     changes from platform callbacks; never poll Linux route netlink.
 15. Keep wireguard-go alive across an invalid TUN fd and pause platform VPN
     retries while the physical underlay is offline.
+16. Treat a successful zero-byte TUN read as EOF and keep empty-read readiness
+    bounded. Never return `(0, nil)` repeatedly from the adapter.
+17. Clear `pendingTunRecovery` only after `ReplaceFD` succeeds; preserve a new
+    recovery request that arrives during reconstruction.
 
 ## Log tags
 
@@ -96,6 +100,14 @@ or socket-bind errors indicate an event or retry loop. Metadata callbacks must
 be signature-deduplicated, network changes coalesced, status waiting left
 blocking for 300 seconds, and VPN retry timers canceled while offline.
 
+If `vpn-tun` is absent while the VPN process consumes a full core, profile the
+process before restarting it. Samples in `syscall.RawSyscall6` called by
+`harmonyTUN.Read` indicate a stale fd returning immediate readiness. Confirm a
+zero-byte read becomes EOF, `tunNeedsRecovery` advances status once per fd
+generation, and the reader blocks on the wake pipe until replacement. Remote
+`tailscale ping` can still work in this state because TSMP does not prove the
+HarmonyOS TUN data path is present.
+
 ### HAP install fails while VPN is connected
 
 Disconnect through the app, wait for `com.tailscale.hos:vpn` to exit, then
@@ -132,6 +144,7 @@ Run on a physical HarmonyOS PC after networking changes:
 | Reopen application | State is retained; reconnect starts automatically |
 | Suspend and resume with network retained | PIDs remain stable; TUN and traffic recover without reconnecting manually |
 | Resume after Wi-Fi/network-ID change | Underlay is rebound, one coalesced recovery plus stabilization runs, MagicDNS and Apps reconnect |
+| Destroyed/stale TUN fd | CPU stays near idle while waiting; same process rebuilds `vpn-tun` and local traffic resumes |
 | 60-second tray-only idle sample | No recurring state spam; UI and VPN CPU remain near idle |
 
 For an Apps regression, record route count and DNS diagnostic fields rather

@@ -142,6 +142,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private stabilizationTimer: number = -1;
   private latestVPNStatus?: CoreVPNStatus;
   private pendingTunRecovery: boolean = false;
+  private pendingTunRecoveryStabilization: boolean = false;
   private tunRecoveryTimer: number = -1;
   private underlayMonitor?: connection.NetConnection;
   private availableUnderlays: Set<number> = new Set<number>();
@@ -227,6 +228,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     this.pendingVPNStatus = undefined;
     this.latestVPNStatus = undefined;
     this.pendingTunRecovery = false;
+    this.pendingTunRecoveryStabilization = false;
     if (this.tunRecoveryTimer !== -1) {
       clearTimeout(this.tunRecoveryTimer);
       this.tunRecoveryTimer = -1;
@@ -290,7 +292,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
         this.latestVPNStatus = this.cloneVPNStatus(status.vpn);
       }
       if (status.tunNeedsRecovery && this.currentUnderlayNetId >= 0) {
-        this.scheduleTunRecovery(750);
+        this.scheduleTunRecovery(750, false);
       }
       this.reconfigureTunIfNeeded(status);
       this.publishStatus(status);
@@ -391,6 +393,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       this.appliedVpnGeneration = generation;
       this.vpnRetryDelay = 1000;
       this.pendingTunRecovery = false;
+      this.pendingTunRecoveryStabilization = false;
       configured = true;
       hilog.info(DOMAIN, TAG,
         'VPN TUN configured with %{public}d addresses, %{public}d routes, %{public}d DNS servers, generation %{public}d',
@@ -423,12 +426,16 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
           pendingStatus.searchDomains, pendingStatus.generation, true);
       } else if (!configured && this.watchingStatus && this.currentUnderlayNetId >= 0) {
         this.scheduleVPNRetry({ generation: generation, addresses: addresses, routes: routes,
-          dnsServers: dnsServers, searchDomains: searchDomains });
+          dnsServers: dnsServers, searchDomains: searchDomains }, stabilize);
+      } else if (configured && this.pendingTunRecovery && this.currentUnderlayNetId >= 0) {
+        // The replacement can itself be invalidated between ReplaceFD and this
+        // finally block. Preserve that newer recovery request.
+        this.armTunRecovery(250);
       }
     }
   }
 
-  private scheduleVPNRetry(status: CoreVPNStatus): void {
+  private scheduleVPNRetry(status: CoreVPNStatus, stabilize: boolean): void {
     if (this.currentUnderlayNetId < 0) {
       this.pendingTunRecovery = true;
       return;
@@ -454,7 +461,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
         return;
       }
       this.reconfigureTun(retryStatus.addresses, retryStatus.routes, retryStatus.dnsServers,
-        retryStatus.searchDomains, retryStatus.generation, true);
+        retryStatus.searchDomains, retryStatus.generation, stabilize);
     }, retryDelay);
   }
 
@@ -477,27 +484,33 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     return false;
   }
 
-  private scheduleTunRecovery(delay: number): void {
+  private scheduleTunRecovery(delay: number, stabilize: boolean): void {
     this.pendingTunRecovery = true;
+    this.pendingTunRecoveryStabilization = this.pendingTunRecoveryStabilization || stabilize;
+    this.armTunRecovery(delay);
+  }
+
+  private armTunRecovery(delay: number): void {
     if (this.tunRecoveryTimer !== -1 || this.destroying || this.currentUnderlayNetId < 0) {
       return;
     }
     this.tunRecoveryTimer = setTimeout((): void => {
       this.tunRecoveryTimer = -1;
       const status: CoreVPNStatus | undefined = this.latestVPNStatus;
-      if (!this.watchingStatus || this.destroying || this.currentUnderlayNetId < 0 || status === undefined) {
+      if (!this.pendingTunRecovery || !this.watchingStatus || this.destroying ||
+        this.currentUnderlayNetId < 0 || status === undefined) {
         return;
       }
       if (this.reconfiguringTun) {
         return;
       }
-      this.pendingTunRecovery = false;
       if (this.stabilizationTimer !== -1) {
         clearTimeout(this.stabilizationTimer);
         this.stabilizationTimer = -1;
       }
+      const stabilize: boolean = this.pendingTunRecoveryStabilization;
       this.reconfigureTun(status.addresses, status.routes, status.dnsServers,
-        status.searchDomains, status.generation, true);
+        status.searchDomains, status.generation, stabilize);
     }, delay);
   }
 
@@ -642,7 +655,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       hilog.info(DOMAIN, TAG, 'Physical underlay changed from %{public}d to %{public}d',
         previousNetId, nextNetId);
       if (nextNetId >= 0 && shouldRebuild) {
-        this.scheduleTunRecovery(750);
+        this.scheduleTunRecovery(750, true);
       } else if (nextNetId < 0) {
         this.pendingTunRecovery = true;
         if (this.vpnRetryTimer !== -1) {

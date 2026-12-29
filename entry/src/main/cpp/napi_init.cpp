@@ -16,6 +16,7 @@ using GoStartFn = char *(*)(int, const char *, const char *, int);
 using GoStatusFn = char *(*)();
 using GoWaitStatusFn = char *(*)(unsigned long long, int);
 using GoReplaceTunFdFn = char *(*)(int);
+using GoDetachTunFdFn = char *(*)();
 using GoUpdateUnderlayFn = char *(*)(int);
 using GoSetExitNodeFn = char *(*)(const char *);
 using GoStopFn = void (*)();
@@ -29,6 +30,7 @@ struct GoApi {
     GoStatusFn status = nullptr;
     GoWaitStatusFn waitStatus = nullptr;
     GoReplaceTunFdFn replaceTunFd = nullptr;
+    GoDetachTunFdFn detachTunFd = nullptr;
     GoUpdateUnderlayFn updateUnderlay = nullptr;
     GoSetExitNodeFn setExitNode = nullptr;
     GoStopFn stop = nullptr;
@@ -57,13 +59,14 @@ GoApi &GetGoApi() {
     api.status = reinterpret_cast<GoStatusFn>(dlsym(api.handle, "HosTailscaleStatus"));
     api.waitStatus = reinterpret_cast<GoWaitStatusFn>(dlsym(api.handle, "HosTailscaleWaitStatus"));
     api.replaceTunFd = reinterpret_cast<GoReplaceTunFdFn>(dlsym(api.handle, "HosTailscaleReplaceTunFd"));
+    api.detachTunFd = reinterpret_cast<GoDetachTunFdFn>(dlsym(api.handle, "HosTailscaleDetachTunFd"));
     api.updateUnderlay = reinterpret_cast<GoUpdateUnderlayFn>(dlsym(api.handle, "HosTailscaleUpdateUnderlay"));
     api.setExitNode = reinterpret_cast<GoSetExitNodeFn>(dlsym(api.handle, "HosTailscaleSetExitNode"));
     api.stop = reinterpret_cast<GoStopFn>(dlsym(api.handle, "HosTailscaleStop"));
     api.freeValue = reinterpret_cast<GoFreeFn>(dlsym(api.handle, "HosTailscaleFree"));
     if (api.version == nullptr || api.probeTunFd == nullptr || api.start == nullptr ||
         api.status == nullptr || api.waitStatus == nullptr || api.replaceTunFd == nullptr || api.updateUnderlay == nullptr ||
-        api.setExitNode == nullptr ||
+        api.setExitNode == nullptr || api.detachTunFd == nullptr ||
         api.stop == nullptr || api.freeValue == nullptr) {
         const char *error = dlerror();
         api.error = error == nullptr ? "missing Go bridge symbols" : error;
@@ -265,6 +268,19 @@ napi_value WaitTailscaleStatus(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+napi_value DetachTailscaleTunFd(napi_env env, napi_callback_info info) {
+    GoApi &api = GetGoApi();
+    std::string errorText = api.error;
+    if (errorText.empty()) {
+        char *goError = api.detachTunFd();
+        errorText = goError;
+        api.freeValue(goError);
+    }
+    napi_value result;
+    napi_create_string_utf8(env, errorText.c_str(), NAPI_AUTO_LENGTH, &result);
+    return result;
+}
+
 napi_value ReplaceTailscaleTunFd(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -350,6 +366,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"getTailscaleStatus", nullptr, GetTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"waitTailscaleStatus", nullptr, WaitTailscaleStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"replaceTailscaleTunFd", nullptr, ReplaceTailscaleTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"detachTailscaleTunFd", nullptr, DetachTailscaleTunFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"updateTailscaleUnderlay", nullptr, UpdateTailscaleUnderlay, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setTailscaleExitNode", nullptr, SetTailscaleExitNode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopTailscale", nullptr, StopTailscale, nullptr, nullptr, nullptr, napi_default, nullptr},

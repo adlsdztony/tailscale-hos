@@ -29,6 +29,9 @@ Treat these as regression-sensitive:
     bounded. Never return `(0, nil)` repeatedly from the adapter.
 17. Clear `pendingTunRecovery` only after `ReplaceFD` succeeds; preserve a new
     recovery request that arrives during reconstruction.
+18. Call `detachTailscaleTunFd()` before platform destroy/create. Drain the
+    active `poll` and release Go's duplicate before requesting a new interface;
+    waiting until the new fd exists can pin the old kernel TUN indefinitely.
 
 ## Log tags
 
@@ -51,6 +54,22 @@ $hdc = 'C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains
 ```
 
 ## Failure guide
+
+### Apps and exit nodes fail after a system update; browsers report network changes
+
+Check system logs for `tun set iff error: 16`, `create vpn interface error`,
+and repeated `DnsParamCache` messages clearing all DNS caches on VPN teardown
+and creation. On HarmonyOS 7.0.0.111(SP7C00E101R9P2), a surviving Go duplicate
+can keep the old TUN busy even after `VpnConnection.destroy()` returns.
+Transport-level `tailscale ping` may succeed while ordinary ICMP and Apps fail.
+
+The replacement sequence must be: pause Go packet I/O, wake/drain its active
+poll, close the duplicate, destroy the platform owner, create/protect the new
+VPN, then attach a duplicate of the replacement fd. A delay or retry alone
+does not release the pinned interface. `detachTailscaleTunFd()` is idempotent;
+while detached, reads wait without a timeout and writes drop without spinning.
+The error log includes the failed operation, numeric platform error code,
+and router generation to distinguish destroy/create/protect/attach failures.
 
 ### Backend is Running but `vpn-tun` is missing
 
@@ -145,15 +164,34 @@ Run on a physical HarmonyOS PC after networking changes:
 | Suspend and resume with network retained | PIDs remain stable; TUN and traffic recover without reconnecting manually |
 | Resume after Wi-Fi/network-ID change | Underlay is rebound, one coalesced recovery plus stabilization runs, MagicDNS and Apps reconnect |
 | Destroyed/stale TUN fd | CPU stays near idle while waiting; same process rebuilds `vpn-tun` and local traffic resumes |
+| Replace TUN with an active blocking read | Old duplicate and kernel poll are released before create; no EBUSY, stuck shutdown, or fd reuse |
 | 60-second tray-only idle sample | No recurring state spam; UI and VPN CPU remain near idle |
 
 For an Apps regression, record route count and DNS diagnostic fields rather
 than copying the full route list into logs or common events.
 
+### TUN adapter unit tests
+
+On a Linux development host with the required Go version, run from
+`entry/src/main/golang`:
+
+```sh
+go test -race -count=20 harmony_tun.go tun_read_liveness.go harmony_tun_linux_test.go tun_read_liveness_test.go
+go test magic_search.go magic_search_test.go
+```
+
+These use datagram socket pairs to exercise the real adapter's blocking poll,
+descriptor release, replacement packet I/O, idempotent detach, concurrent
+close, and batching at slab boundaries. The separate DNS test checks suffix
+scope and profile changes. They require no TUN privileges or access to a tailnet. Do not treat them
+as a substitute for the physical-device routing matrix. The retail HarmonyOS
+PC rejects standalone unsigned test executables uploaded through HDC; an ARM64
+cross-compile alone does not prove that these tests ran on that device.
+
 ## Updating upstream Tailscale
 
-1. Start from the current stable pin, `v1.102.2` at
-   `eb67e5dcbe145d63e1128b9b4b630f8a82da101f`, and record the old and new
+1. Start from the current stable pin, `v1.106.7` at
+   `d2641f8fb86254fe12d145ff57e6846603ef0257`, and record the old and new
    upstream tag and commit IDs.
 2. Review mobile-platform and `netns` interface changes.
 3. Reapply the overlay only through `build.ps1`; do not edit the sibling repo.

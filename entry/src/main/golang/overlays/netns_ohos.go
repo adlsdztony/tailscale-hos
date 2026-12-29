@@ -17,11 +17,15 @@ static int hosBindSocketToNetwork(int fd, int netId) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
+	"log"
+	"net"
 	"os"
 	"strconv"
 	"syscall"
 
+	"golang.org/x/sys/unix"
 	"tailscale.com/net/netmon"
 	"tailscale.com/types/logger"
 )
@@ -56,4 +60,29 @@ func controlC(network, address string, c syscall.RawConn) error {
 		return fmt.Errorf("RawConn.Control on %T: %w", c, err)
 	}
 	return bindErr
+}
+
+// Keep the upstream v1.106.7 PeerAPI listener restriction when replacing
+// netns_linux.go. Underlay binding applies only to outbound transport sockets.
+func SetListenConfigInterfaceName(lc *net.ListenConfig, ifName string) error {
+	if lc == nil {
+		return errors.New("nil ListenConfig")
+	}
+	if lc.Control != nil {
+		return errors.New("ListenConfig.Control already set")
+	}
+	lc.Control = func(network, address string, c syscall.RawConn) error {
+		var sockErr error
+		err := c.Control(func(fd uintptr) {
+			sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, ifName)
+		})
+		if sockErr != nil {
+			log.Printf("[unexpected] netns: SO_BINDTODEVICE(%q) on %v %v: %v", ifName, network, address, sockErr)
+		}
+		if err != nil {
+			return fmt.Errorf("RawConn.Control on %T: %w", c, err)
+		}
+		return nil
+	}
+	return nil
 }

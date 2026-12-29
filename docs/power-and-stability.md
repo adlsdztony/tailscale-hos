@@ -138,6 +138,86 @@ no additional TUN rebuild occurred. Its final functional pass also established
 TCP to `magic16:22`. These are short functional samples; the reporter owns the
 longer battery and suspend/resume reproduction run.
 
+## HarmonyOS system-update regression (2026-10-20)
+
+On HarmonyOS 7.0.0.111(SP7C00E101R9P2), the old implementation repeatedly
+failed replacement with `tun set iff error: 16` (EBUSY). The Go duplicate kept
+the old kernel TUN alive until `ReplaceFD`, but creation of that replacement
+required the old interface to be released first. System logs showed each retry
+destroying/recreating the VPN and clearing all DNS caches. Remote TSMP ping
+worked while ordinary ICMP and App Connector HTTPS failed.
+
+The beta.3 release detaches Go's fd and drains its active blocking poll before
+the platform destroy/create sequence. Packet reads remain blocked on the wake
+pipe and writes drop until attachment; no periodic work was added. Failed
+operations now identify their stage and platform error code.
+
+The signed ARM64 release HAP was built and installed on the same device:
+
+- Version: `1.0.0-beta.3`, versionCode `1000002`, packaged `debug=false`.
+- Size: 23,770,433 bytes.
+- SHA-256: `C7A12DD2609D83D6B898D9999E4712C86B9213A2641A70408A492B0FC7890D3C`.
+- Upstream core remains stable `1.102.2-teb67e5dcb`.
+
+The quick physical-device pass verified:
+
+- Initial connection applied 1,943 routes successfully. No EBUSY or repeated
+  failed reconstruction occurred in either tested VPN process.
+- Selecting `hiserver` applied 1,946 routes. A request to
+  `https://1.1.1.1/cdn-cgi/trace` with the appropriate TLS hostname returned
+  HTTP 200 and reported a Canadian exit location.
+- Restoring None returned to 1,943 routes. `chatgpt.com/cdn-cgi/trace` returned
+  HTTP 200 with the Korean App Connector egress, including after reconnecting
+  and hiding the main window.
+- MagicDNS resolved `magic16`; ordinary ICMP to that peer and the Windows
+  development peer succeeded, and Windows ordinary ICMP to HarmonyOS also
+  succeeded. TCP port 22 was reachable by the MagicDNS name; no authenticated
+  SSH session was performed by the agent.
+- Without an exit node, ordinary Baidu and Bilibili IPv4 TLS probes completed
+  in approximately 0.33 and 0.26 seconds, including HDC overhead. The standalone
+  OpenSSL CLI had no configured CA trust bundle; its issuer warning does not
+  represent a VPN transport failure. Application/browser trust was unchanged.
+- Disconnect removed the VPN process/interface; reconnect retained identity
+  and restored routes, MagicDNS, Apps, and peer connectivity. Closing the title
+  bar left both application and VPN processes alive with a working TUN.
+- A 45.20-second tray-only process CPU sample advanced `/proc/<pid>/stat`
+  user+system time by 34 ticks at `CLK_TCK=100`: approximately 0.75% of one
+  core. No additional TUN configurations occurred during the idle observation.
+  This is a short observation, not a battery-life or long-suspend guarantee.
+
+The host zero-read/liveness tests passed. The new Linux adapter lifecycle
+tests cross-compiled for ARM64, but this retail device rejected standalone
+unsigned executables uploaded through HDC. They were not executed there;
+see the Linux host command in `maintenance.md`. Long suspend/resume and
+multi-hour battery reproduction were not repeated in this quick pass.
+
+## PC beta.4 core upgrade
+
+The signed ARM64 release build uses Tailscale v1.106.7 and patched Go 1.27.5.
+On MOR-W52 7.0.0.136(SP7C00E101R10P2), API 26, the VPN process reported
+`1.106.7-td2641f8fb`. The final 24,492,488-byte HAP has SHA-256
+`E8D16AA2835262E52D126B9A2406EECC947A0A715CC5910351B938382961E6F9`.
+
+- The first build resolved peer FQDNs but failed to resolve short names.
+  The scoped search-domain adapter restored short-name lookups on the final
+  build. Full-MTU IPv4 ping (1252 bytes of ICMP payload) succeeded 3/3, and
+  an SSH server banner was received by short name. No SSH login was attempted.
+- Selecting an exit node changed 2,246 routes to 2,249 and an HTTPS trace
+  reported Canada. Disabling it restored 2,246 routes and the configured Apps
+  domain returned HTTP 200 via Korea. Ordinary website TLS also connected.
+- Disconnect removed the process and interface. Reconnect retained identity.
+  A DNS lookup during initial TUN reconstruction failed transiently after the
+  backend had already reported Running. After stabilization, short names and
+  Apps worked in tray mode. Windows-originated ICMP occasionally timed out
+  on the first packet with a three-second timeout. The next six probes passed.
+- The VPN process used 39 ticks at 100 Hz in 59.22 seconds (0.66% of one CPU)
+  while hidden, without additional TUN rebuilds. Extended sleep, network
+  changes, battery life and fresh interactive authentication remain untested
+  for this build.
+- The TUN socket-pair tests ran 20 times under Linux/amd64 via WSL. The
+  ARM64 test executable was cross-compiled only. ARM64 assembler tests,
+  the host short-name scope test and module verification passed.
+
 ## Release validation
 
 Repeat the measurement after changes to status propagation, logging, TUN I/O,

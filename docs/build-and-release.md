@@ -6,9 +6,9 @@
 - DevEco Studio with HarmonyOS SDK and Native SDK API 26
 - Physical HarmonyOS PC/2in1 in developer mode
 - ARM64 (`arm64-v8a`)
-- Sibling upstream `tailscale/` checkout at stable tag `v1.102.2`
-  (`eb67e5dcbe145d63e1128b9b4b630f8a82da101f`)
-- HarmonyOS-compatible patched Go 1.26.6
+- Sibling upstream `tailscale/` checkout at stable tag `v1.106.7`
+  (`d2641f8fb86254fe12d145ff57e6846603ef0257`)
+- HarmonyOS-compatible patched Go 1.27.5
 
 ## Workspace layout
 
@@ -56,7 +56,7 @@ entry/libs/arm64-v8a/libtailscale_go.h
 
 The script derives version stamps from the sibling Tailscale checkout. For the
 required stable pin, its final line must identify
-`Tailscale 1.102.2-teb67e5dcb`. Treat a `dev` version in device HostInfo logs as
+`Tailscale 1.106.7-td2641f8fb`. Treat a `dev` version in device HostInfo logs as
 a release blocker.
 
 The Go binary embeds VCS metadata, so a rebuild with unchanged Go sources can

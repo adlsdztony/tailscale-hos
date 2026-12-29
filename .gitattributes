@@ -1,0 +1,2 @@
+# Preserve the exact patch payload, including diff context whitespace.
+patches/go*-ohos.patch -text -whitespace

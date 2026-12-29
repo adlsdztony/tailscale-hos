@@ -53,7 +53,6 @@ interface DNSStatus {
   routeCount: number;
   appRouteCount: number;
   conn25Enabled: boolean;
-  conn25Routes: number;
 }
 
 interface PublishedStatus {
@@ -351,10 +350,19 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       return;
     }
     let configured: boolean = false;
+    let operation: string = 'release Go TUN';
     this.reconfiguringTun = true;
     try {
+      // Release Go's duplicate and drain its active poll before destroying the
+      // platform owner. Otherwise the old interface survives and create fails
+      // with EBUSY on newer systems, repeatedly clearing system DNS caches.
+      const detachError: string = nativeBridge.detachTailscaleTunFd();
+      if (detachError.length > 0) {
+        throw new Error(`Release previous TUN: ${detachError}`);
+      }
       const previousConnection: vpnExtension.VpnConnection | undefined = this.connection;
       if (previousConnection !== undefined) {
+        operation = 'destroy previous VPN';
         this.connection = undefined;
         this.tunFd = -1;
         try {
@@ -376,16 +384,19 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       }
       const nextConnection: vpnExtension.VpnConnection = vpnExtension.createVpnConnection(this.context);
       this.connection = nextConnection;
+      operation = 'create replacement VPN';
       this.tunFd = await nextConnection.create(vpnConfig(addresses, routes, dnsServers, searchDomains));
       if (this.destroying) {
         await this.destroyVPNConnection(nextConnection);
         return;
       }
+      operation = 'protect VPN process';
       await nextConnection.protectProcessNet();
       if (this.destroying) {
         await this.destroyVPNConnection(nextConnection);
         return;
       }
+      operation = 'attach replacement TUN';
       const replaceError: string = nativeBridge.replaceTailscaleTunFd(this.tunFd);
       if (replaceError.length > 0) {
         throw new Error(replaceError);
@@ -415,8 +426,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
         }, 1000);
       }
     } catch (error) {
-      const vpnError = error as Error;
-      hilog.error(DOMAIN, TAG, 'Failed to reconfigure VPN TUN: %{public}s', vpnError.message);
+      const vpnError = error as BusinessError;
+      hilog.error(DOMAIN, TAG,
+        'Failed to reconfigure VPN TUN at %{public}s (code %{public}d, generation %{public}d): %{public}s',
+        operation, vpnError.code ?? 0, generation, vpnError.message);
     } finally {
       this.reconfiguringTun = false;
       const pendingStatus: CoreVPNStatus | undefined = this.pendingVPNStatus;

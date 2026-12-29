@@ -18,8 +18,8 @@ and embeds the upstream Tailscale Go networking core.
 - Event-driven, low-wakeup background operation
 - ARM64 HarmonyOS PC support
 
-The current `v1.0.0-beta.2` build was tested on a physical ARM64 HarmonyOS PC
-running API 26 with the official Tailscale `v1.102.2` core.
+The current `v1.0.0-beta.4` build was tested on a physical ARM64 HarmonyOS PC
+running API 26 with the official Tailscale `v1.106.7` core.
 Traffic remains connected after the main window is closed, and the system
 status bar item can restore or exit the application.
 
@@ -29,7 +29,7 @@ The beta HAP is developer-signed. The target HarmonyOS PC must be in developer
 mode and accepted by the signing profile.
 
 ```powershell
-hdc install -r .\tailscale-hos-v1.0.0-beta.2-arm64.hap
+hdc install -r .\tailscale-hos-v1.0.0-beta.4-arm64.hap
 ```
 
 Open **Tailscale HOS**. The VPN starts automatically; complete login in the
@@ -52,14 +52,14 @@ Requirements:
 - Windows and DevEco Studio
 - HarmonyOS SDK / Native SDK API 26
 - ARM64 target
-- A sibling checkout of upstream Tailscale pinned to stable tag `v1.102.2`
-  (`eb67e5dcbe145d63e1128b9b4b630f8a82da101f`)
-- A HarmonyOS-compatible patched Go 1.26.6 toolchain for building the Go shared
+- A sibling checkout of upstream Tailscale pinned to stable tag `v1.106.7`
+  (`d2641f8fb86254fe12d145ff57e6846603ef0257`)
+- A HarmonyOS-compatible patched Go 1.27.5 toolchain for building the Go shared
   library
 
 The repository does not include a prebuilt `libtailscale_go.so`. Apply
-[`patches/go1.26.6-ohos.patch`](patches/go1.26.6-ohos.patch) to the official Go
-1.26.6 source, build the patched toolchain, and then build the shared library.
+[`patches/go1.27.5-ohos.patch`](patches/go1.27.5-ohos.patch) to the official Go
+1.27.5 source, build the patched toolchain, and then build the shared library.
 See the complete [patched Go toolchain guide](docs/patched-go-toolchain.md).
 
 Configure application signing locally in DevEco Studio. Machine-specific
@@ -85,7 +85,7 @@ Maintainer documentation is organized under [`docs/`](docs/README.md):
 - [HarmonyOS VPN, routing, and DNS](docs/vpn-and-routing.md)
 - [Go core and native bridge](docs/go-core.md)
 - [Power and stability](docs/power-and-stability.md)
-- [Patched Go 1.26.6 toolchain](docs/patched-go-toolchain.md)
+- [Patched Go 1.27.5 toolchain](docs/patched-go-toolchain.md)
 - [Build, deployment, and release](docs/build-and-release.md)
 - [Maintenance and troubleshooting](docs/maintenance.md)
 

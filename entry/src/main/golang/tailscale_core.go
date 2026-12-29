@@ -17,9 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tailscale.com/appc"
 	"tailscale.com/feature/buildfeatures"
-	_ "tailscale.com/feature/conn25"
+	"tailscale.com/feature/conn25"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
@@ -68,7 +67,6 @@ type dnsStatusResponse struct {
 	RouteCount    int      `json:"routeCount"`
 	AppRouteCount int      `json:"appRouteCount"`
 	Conn25Enabled bool     `json:"conn25Enabled"`
-	Conn25Routes  int      `json:"conn25Routes"`
 }
 
 type machineResponse struct {
@@ -278,6 +276,18 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		return fmt.Errorf("start local backend: %w", err)
 	}
 	backend.SetVarRoot(stateDir)
+	sys.DNSManager.Get().Resolver().SetMagicDNSHosts(harmonyMagicHosts{
+		MagicDNSHosts: backend.HarmonyMagicHosts(),
+		searchSuffix: func() string {
+			nm := backend.NetMapNoPeers()
+			if nm == nil || !nm.DNS.Proxied {
+				return ""
+			}
+			facade.mu.Lock()
+			defer facade.mu.Unlock()
+			return activeMagicSuffix(nm.MagicDNSSuffix(), facade.snapshot.SearchPaths)
+		},
+	})
 	if err := netstackImpl.Start(backend); err != nil {
 		backend.Shutdown()
 		netstackImpl.Close()
@@ -302,7 +312,7 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 	notifyCtx, notifyCancel := context.WithCancel(context.Background())
 	go backend.WatchNotifications(notifyCtx,
 		ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches|
-			ipn.NotifyNoNetMap|ipn.NotifyInProcessNoDisconnect,
+			ipn.NotifyInProcessNoDisconnect,
 		nil, func(notify *ipn.Notify) bool {
 			if statusNotifyRelevant(notify) {
 				markStatusChanged()
@@ -335,7 +345,7 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 func statusNotifyRelevant(notify *ipn.Notify) bool {
 	if notify.ErrMessage != nil || notify.LoginFinished != nil || notify.State != nil ||
 		notify.Prefs != nil || notify.SelfChange != nil || notify.InitialStatus != nil ||
-		notify.NetMap != nil || len(notify.PeersChanged) > 0 || len(notify.PeersRemoved) > 0 ||
+		len(notify.PeersChanged) > 0 || len(notify.PeersRemoved) > 0 ||
 		notify.BrowseToURL != nil {
 		return true
 	}
@@ -345,6 +355,15 @@ func statusNotifyRelevant(notify *ipn.Notify) bool {
 		}
 	}
 	return false
+}
+
+func detachTailscaleTun() error {
+	coreState.Lock()
+	defer coreState.Unlock()
+	if coreState.runtime == nil {
+		return errors.New("Tailscale core is not running")
+	}
+	return coreState.runtime.tun.DetachFD()
 }
 
 func replaceTailscaleTun(tunFD int) error {
@@ -469,15 +488,15 @@ func dnsStatus(backend *ipnlocal.LocalBackend) dnsStatusResponse {
 			response.AppRouteCount++
 		}
 	}
-	conn25Routes := appc.AppDNSRoutes(nm.HasCap, nm.SelfNode)
-	response.Conn25Routes = len(conn25Routes)
+	// Since 1.106, conn25 supplies extra routes via its private ExtraDNSRoutes
+	// hook. Only report counts actually present in the control-plane map.
 	return response
 }
 
 func isAppResolverSet(resolvers []*dnstype.Resolver) bool {
 	for _, resolver := range resolvers {
 		if resolver != nil && (strings.HasPrefix(resolver.Addr, "http://") ||
-			strings.HasPrefix(resolver.Addr, appc.DNSAddrScheme+":")) {
+			strings.HasPrefix(resolver.Addr, conn25.DNSAddrScheme+":")) {
 			return true
 		}
 	}

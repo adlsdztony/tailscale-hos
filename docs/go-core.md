@@ -23,6 +23,7 @@ them with `HosTailscaleFree`.
 | `HosTailscaleStart` | Duplicate the fd, set underlay ID, and start core |
 | `HosTailscaleStatus` | Return current state as JSON |
 | `HosTailscaleWaitStatus` | Wait for a status sequence change or watchdog timeout |
+| `HosTailscaleDetachTunFd` | Pause I/O, drain the active poll, and release the old duplicate before platform reconstruction |
 | `HosTailscaleReplaceTunFd` | Duplicate and install replacement TUN fd |
 | `HosTailscaleUpdateUnderlay` | Update socket-binding network ID and publish an upstream major network change |
 | `HosTailscaleSetExitNode` | Apply stable exit-node ID |
@@ -92,7 +93,7 @@ access works in an ordinary signed HarmonyOS application.
 
 `build.ps1` uses Go's overlay mechanism to replace Tailscale's
 `netns_linux.go` with the HarmonyOS socket-binding implementation and inject
-`netmon/external_ohos.go`. The upstream `tailscale/` checkout remains
+`netmon/external_ohos.go` and `ipnlocal/magic_hosts_ohos.go`. The upstream `tailscale/` checkout remains
 unmodified.
 
 The build also enables `ts_omit_portmapper`; HarmonyOS does not provide the
@@ -100,8 +101,8 @@ Linux port-mapping environment expected by that subsystem.
 
 Before cross-compiling, `build.ps1` runs upstream `cmd/mkversion` and injects
 the same `longStamp`, `shortStamp`, and Git commit values used by Tailscale's
-distribution builds. A checkout at `v1.102.2` must therefore report
-`1.102.2-teb67e5dcb`, not a plain-`go build` `dev...-dirty` version.
+distribution builds. A checkout at `v1.106.7` must therefore report
+`1.106.7-td2641f8fb`, not a plain-`go build` `dev...-dirty` version.
 
 The module has this local replacement:
 
@@ -110,6 +111,12 @@ replace tailscale.com => ../../../../../tailscale
 ```
 
 Therefore the sibling repository location is part of the build contract.
+
+The v1.106.7 core supplies connector-managed DNS routes through its own
+`ExtraDNSRoutes` hook. The diagnostic counts describe the received control
+map only. There is no separate public count of the private conn25 routes.
+The OHOS netns overlay preserves upstream PeerAPI listener binding separately
+from outbound transport binding to the physical network.
 
 ## Toolchain constraint
 

@@ -13,7 +13,10 @@ import (
 // processes. VpnConnection already configured the interface and owns its
 // platform lifecycle; the Go core only needs packet I/O over the supplied fd.
 type harmonyTUN struct {
+	readMu            sync.Mutex
 	mu                sync.RWMutex
+	pollIdle          *sync.Cond
+	polling           int
 	file              *os.File
 	fd                int
 	wakeRead          int
@@ -48,6 +51,7 @@ func newHarmonyTUNFromFD(fd int, onInvalid func(string)) (*harmonyTUN, error) {
 		events:     make(chan tun.Event, 2),
 		generation: 1,
 	}
+	device.pollIdle = sync.NewCond(&device.mu)
 	device.events <- tun.EventUp
 	return device, nil
 }
@@ -70,10 +74,17 @@ func (t *harmonyTUN) File() *os.File {
 	return t.file
 }
 
-func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	if len(bufs) == 0 || len(sizes) == 0 {
-		return 0, nil
+const harmonyMTU = 1280
+
+func (t *harmonyTUN) Read(slab []byte, descriptors []tun.ReadPacket) (int, error) {
+	const gap = tun.ReadPacketSpacing
+	if len(descriptors) == 0 || len(slab) < harmonyMTU+2*gap {
+		return 0, tun.ErrTooManySegments
 	}
+	// A single reader owns the wake pipe. Multiple pollers could otherwise
+	// consume each other's wakeup while a platform replacement waits for them.
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -83,19 +94,22 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	t.mu.Unlock()
 	defer t.finishRead()
 
-	maxPackets := min(len(bufs), len(sizes))
+	maxPackets := min(t.BatchSize(), len(descriptors))
 	var liveness tunReadLivenessGuard
 	for {
-		t.mu.RLock()
+		t.mu.Lock()
 		if t.closed {
-			t.mu.RUnlock()
+			t.mu.Unlock()
 			return 0, os.ErrClosed
 		}
 		fd := t.fd
 		wakeRead := t.wakeRead
 		generation := t.generation
 		needsRecovery := t.needsRecovery && t.invalidGeneration == generation
-		t.mu.RUnlock()
+		if !needsRecovery {
+			t.polling++
+		}
+		t.mu.Unlock()
 		if needsRecovery {
 			if waitErr := t.markInvalidAndWait(generation, wakeRead, "TUN generation is awaiting replacement"); waitErr != nil {
 				return 0, waitErr
@@ -108,7 +122,12 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			{Fd: int32(fd), Events: unix.POLLIN},
 			{Fd: int32(wakeRead), Events: unix.POLLIN},
 		}
-		if _, err := unix.Poll(pollFDs, -1); err != nil {
+		_, pollErr := unix.Poll(pollFDs, -1)
+		t.mu.Lock()
+		t.polling--
+		t.pollIdle.Broadcast()
+		t.mu.Unlock()
+		if err := pollErr; err != nil {
 			if err == unix.EINTR {
 				continue
 			}
@@ -148,8 +167,11 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		packets := 0
 		var readErr error
 		wouldBlock := false
-		for packets < maxPackets {
-			n, err := unix.Read(fd, bufs[packets][offset:])
+		// Reserve WireGuard headroom and tailroom. TUN reads consume a
+		// whole datagram, so never start a read into a sub-MTU remainder.
+		offset := gap
+		for packets < maxPackets && len(slab)-offset >= harmonyMTU+gap {
+			n, err := unix.Read(fd, slab[offset:len(slab)-gap])
 			if err == unix.EAGAIN {
 				wouldBlock = true
 				break
@@ -161,7 +183,8 @@ func (t *harmonyTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 				readErr = err
 				break
 			}
-			sizes[packets] = n
+			descriptors[packets] = tun.ReadPacket{Offset: offset, Size: n}
+			offset += n + gap
 			packets++
 		}
 		t.mu.RUnlock()
@@ -342,11 +365,39 @@ func (t *harmonyTUN) NeedsRecovery() bool {
 	return t.needsRecovery
 }
 
-func (t *harmonyTUN) MTU() (int, error) { return 1280, nil }
+func (t *harmonyTUN) MTU() (int, error) { return harmonyMTU, nil }
 
 func (t *harmonyTUN) Name() (string, error) { return "vpn-tun", nil }
 
 func (t *harmonyTUN) Events() <-chan tun.Event { return t.events }
+
+// DetachFD releases our duplicate before VpnConnection.destroy/create. Keeping
+// it until ReplaceFD pins the old kernel TUN and makes the next TUNSETIFF fail
+// with EBUSY on newer HarmonyOS releases. Keep wgengine's reader alive, blocked
+// on the wake pipe, and drop writes until a replacement has been installed.
+func (t *harmonyTUN) DetachFD() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return os.ErrClosed
+	}
+	if t.file == nil {
+		return nil
+	}
+	file := t.file
+	t.file = nil
+	t.fd = -1
+	t.generation++
+	t.needsRecovery = true
+	t.invalidGeneration = t.generation
+	signalWakeFD(t.wakeWrite)
+	// poll holds a kernel reference even after close(fd). Wait for its wakeup
+	// before returning to ArkTS so no old reference survives into create().
+	for t.polling > 0 {
+		t.pollIdle.Wait()
+	}
+	return file.Close()
+}
 
 func (t *harmonyTUN) Close() error {
 	var err error
@@ -392,6 +443,10 @@ func (t *harmonyTUN) Close() error {
 func (t *harmonyTUN) ReplaceFD(fd int) error {
 	file, err := prepareHarmonyTUNFile(fd)
 	if err != nil {
+		return err
+	}
+	if err := t.DetachFD(); err != nil {
+		file.Close()
 		return err
 	}
 	t.mu.Lock()

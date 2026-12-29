@@ -41,7 +41,7 @@ upstream licenses and copyrights.
 
 ## Go toolchain patch
 
-`patches/go1.26.6-ohos.patch` modifies files from the Go project and includes
+`patches/go1.26.6-ohos.patch` and `patches/go1.27.5-ohos.patch` modify files from the Go project and include
 Go project source fragments. Those portions remain Copyright 2009 The Go
 Authors and are distributed under the license reproduced in
 `patches/GO-LICENSE`.

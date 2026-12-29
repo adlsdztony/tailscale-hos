@@ -19,6 +19,8 @@ sequenceDiagram
     V->>N: startTailscale(fd, stateDir, "", netId)
     N->>G: dup(fd), start LocalBackend/wgengine/netstack
     G-->>V: status JSON with router/DNS generation
+    V->>N: detachTailscaleTunFd
+    N->>G: pause I/O, wake/drain poll, close duplicate
     V->>H: destroy probe VPN
     V->>H: create VPN with Tailscale addresses/routes/DNS
     H-->>V: replacement TUN fd
@@ -55,9 +57,23 @@ the platform behavior is revalidated.
 
 - HarmonyOS returns the original fd from `VpnConnection.create()`.
 - The C ABI duplicates it before handing it to Go.
-- `harmonyTUN` owns the duplicate and closes it on replacement or shutdown.
+- `harmonyTUN` owns the duplicate and closes it before platform reconstruction
+  or on shutdown.
 - `harmonyTUN.ReplaceFD` accepts ownership of the new duplicate even on error.
 - ArkTS destroys the old `VpnConnection`; it must not try to reuse the old fd.
+
+Before every destroy/create, `detachTailscaleTunFd()` pauses packet I/O and
+wakes the active TUN `poll`. A condition variable waits until that syscall has
+returned, then closes the Go duplicate. Closing a descriptor while the kernel
+still holds a reference for `poll` is insufficient. The wake pipe has one
+serialized reader, so a second read cannot consume the teardown wakeup.
+Detachment does not send `EventDown` or stop wgengine. It remains blocked on the
+wake pipe, and writes drop until `ReplaceFD` installs the new descriptor.
+
+This ordering is required on HarmonyOS 7.0.0.111(SP7C00E101R9P2): retaining the
+old duplicate until a replacement is available pins `vpn-tun`, causing
+`TUNSETIFF` EBUSY (16). Repeated failed creation also repeatedly clears system
+DNS caches and interferes with ordinary applications.
 
 `harmonyTUN` deliberately avoids `TUNGETIFF` and Linux TUN configuration ioctls,
 which are denied to the application. It implements only packet I/O, MTU 1280,
@@ -68,6 +84,12 @@ wake pipe. Replacement and close signal the pipe, so idle operation has no
 250 ms timeout wakeups. `generation` prevents a read from consuming the wrong
 fd after a concurrent replacement. Up to 16 queued packets are drained per
 read call to reduce syscall and scheduler overhead during bursts.
+
+With the wireguard-go revision pinned by v1.106.7, each read fills a caller
+provided slab and a list of offset/size descriptors. Leave
+`tun.ReadPacketSpacing` bytes before, between and after packets. Stop the
+batch when the slab cannot fit another full MTU and trailing gap, leaving
+the next datagram queued for the next call.
 
 If HarmonyOS invalidates the TUN during suspend, returning that error to
 wireguard-go would permanently terminate its read routine. Instead,
@@ -135,6 +157,16 @@ eventually disconnect.
 
 ## DNS and MagicDNS
 
+Upstream v1.106.7 expects the OS to expand single-label names before the
+query reaches its DNS resolver (upstream commit `0a1eb8c4d`). On the API 26
+PC the FQDN resolved and the short name failed. The project-owned ipnlocal
+overlay exposes the upstream live host index, which `magic_search.go` wraps
+before backend startup. It qualifies a single label only when MagicDNS is
+enabled and the active VPN search list includes the current tailnet suffix.
+Lookups use the live index without additional upstream DNS queries. Misses
+continue through normal DNS handling. PTR, FQDN and subdomain behavior stay
+with the upstream resolver.
+
 The Go DNS configurator cannot read Linux resolver files after the VPN is
 active. `harmony_dns.go` queries the captured physical network using
 `OH_NetConn_GetConnectionProperties` and returns those servers from
@@ -160,7 +192,7 @@ direct `100.x.y.z` traffic can still work.
 ## Tailscale Apps / App Connector
 
 Apps depend on both accepted routes and Tailscale DNS. Keep `RouteAll` and
-`CorpDNS` enabled. The blank `tailscale.com/feature/conn25` import registers the
+`CorpDNS` enabled. The `tailscale.com/feature/conn25` import registers the
 new capability hooks when the tailnet uses them; older control-provided App
 Connector DNS routes remain supported.
 

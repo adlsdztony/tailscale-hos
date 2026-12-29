@@ -1,4 +1,4 @@
-# Patched Go 1.26.6 toolchain
+# Patched Go 1.27.5 toolchain
 
 ## Why this patch exists
 
@@ -6,7 +6,7 @@ Tailscale HOS builds the Go core as an ARM64 `c-shared` library and loads it
 inside a HarmonyOS application process. HarmonyOS uses an OpenHarmony musl
 userspace, while Go does not currently expose HarmonyOS as a supported `GOOS`.
 
-Stock Go 1.26.6 can emit a Linux/ARM64 shared library, but that library did not
+Stock Go 1.26.6 could emit a Linux/ARM64 shared library, but that library did not
 initialize or execute safely when loaded on the tested HarmonyOS PC. The patch
 contains three narrowly scoped compatibility changes:
 
@@ -17,17 +17,23 @@ contains three narrowly scoped compatibility changes:
 3. Initialize arguments and environment correctly when a Go shared library is
    loaded by OpenHarmony musl without the normal executable `argv` layout.
 
-The patch is tied to official Go `go1.26.6` at commit:
+For the v1.106.7 upgrade, the previous 1.26.6 patch was ported to Go 1.27.5.
+The ARM64 assembler now uses case 109 for vector comparisons. The GD sequence
+uses case 111, and the RelocType string table was regenerated against the new
+Go sources. Use a separate toolchain directory and build cache. Keep the older
+patch for reproducing beta.3 only.
+
+The patch is tied to official Go `go1.27.5` at commit:
 
 ```text
-1ea5a71ad8ceb7b9f16b4b6f8ea4739a4327dd6e
+f5502b774a978526436e7e00b1ddcdd37467d183
 ```
 
 Patch file:
 
 ```text
-patches/go1.26.6-ohos.patch
-SHA-256: BD929987C0168288A28BF0CD413CCD4DC14C7CD1A0C7D33F3D354D42E19CAC1E
+patches/go1.27.5-ohos.patch
+SHA-256: D9B8046098ABA4F92C7643351C1B76483226EA241560821A40EA4C35E67F4112
 ```
 
 The patch includes Go source code and is distributed under the Go project
@@ -50,12 +56,12 @@ The commands below assume PowerShell is opened at the `hos_tailscale` root.
 $repoRoot = (Resolve-Path '.').Path
 $workspaceRoot = Split-Path -Parent $repoRoot
 $toolchainsRoot = Join-Path $workspaceRoot 'toolchains'
-$goRoot = Join-Path $toolchainsRoot 'go1.26.6-ohos'
-$expectedGoCommit = '1ea5a71ad8ceb7b9f16b4b6f8ea4739a4327dd6e'
+$goRoot = Join-Path $toolchainsRoot 'go1.27.5-ohos'
+$expectedGoCommit = 'f5502b774a978526436e7e00b1ddcdd37467d183'
 
 New-Item -ItemType Directory -Force -Path $toolchainsRoot | Out-Null
 git clone https://go.googlesource.com/go $goRoot
-git -C $goRoot checkout --detach go1.26.6
+git -C $goRoot checkout --detach go1.27.5
 
 $actualGoCommit = (git -C $goRoot rev-parse HEAD).Trim()
 if ($actualGoCommit -ne $expectedGoCommit) {
@@ -75,7 +81,7 @@ instead.
 ## 2. Check and apply the patch
 
 ```powershell
-$patchPath = (Resolve-Path '.\patches\go1.26.6-ohos.patch').Path
+$patchPath = (Resolve-Path '.\patches\go1.27.5-ohos.patch').Path
 
 git -C $goRoot apply --check $patchPath
 git -C $goRoot apply $patchPath
@@ -94,7 +100,7 @@ To verify the patch itself before building:
 
 ```powershell
 $patchHash = (Get-FileHash -Algorithm SHA256 $patchPath).Hash
-if ($patchHash -ne 'BD929987C0168288A28BF0CD413CCD4DC14C7CD1A0C7D33F3D354D42E19CAC1E') {
+if ($patchHash -ne 'D9B8046098ABA4F92C7643351C1B76483226EA241560821A40EA4C35E67F4112') {
   throw "Unexpected patch hash: $patchHash"
 }
 ```
@@ -126,9 +132,9 @@ $patchedGo = Join-Path $goRoot 'bin\go.exe'
 Expected essentials:
 
 ```text
-go version go1.26.6 windows/amd64
-GOROOT=<your go1.26.6-ohos directory>
-GOVERSION=go1.26.6
+go version go1.27.5 windows/amd64
+GOROOT=<your go1.27.5-ohos directory>
+GOVERSION=go1.27.5
 GOHOSTOS=windows
 GOHOSTARCH=amd64
 ```
@@ -136,17 +142,17 @@ GOHOSTARCH=amd64
 ## 4. Check out the tested Tailscale revision
 
 The Go module uses a local replacement and expects `tailscale/` beside
-`hos_tailscale/`. The tested stable upstream release is `v1.102.2`, at:
+`hos_tailscale/`. The tested stable upstream release is `v1.106.7`, at:
 
 ```text
-eb67e5dcbe145d63e1128b9b4b630f8a82da101f
+d2641f8fb86254fe12d145ff57e6846603ef0257
 ```
 
 ```powershell
 $tailscaleRoot = Join-Path $workspaceRoot 'tailscale'
 git clone https://github.com/tailscale/tailscale.git $tailscaleRoot
-git -C $tailscaleRoot fetch origin tag v1.102.2
-git -C $tailscaleRoot checkout --detach v1.102.2
+git -C $tailscaleRoot fetch origin tag v1.106.7
+git -C $tailscaleRoot checkout --detach v1.106.7
 ```
 
 When the sibling repository already exists, verify it instead of overwriting it:
@@ -160,20 +166,20 @@ git -C $tailscaleRoot status --short
 Expected revision and tag:
 
 ```text
-eb67e5dcbe145d63e1128b9b4b630f8a82da101f
-v1.102.2
+d2641f8fb86254fe12d145ff57e6846603ef0257
+v1.106.7
 ```
 
 ## 5. Build the ARM64 HarmonyOS shared library
 
 `build.ps1` configures `GOOS=linux`, `GOARCH=arm64`, cgo, the HarmonyOS clang
-target/sysroot, `-buildmode=c-shared`, `-trimpath`, and the project netns
-overlay. `GOOS=linux` is intentional because upstream Go has no HarmonyOS port;
+target/sysroot, `-buildmode=c-shared`, `-trimpath`, and the project netns,
+netmon and MagicDNS overlays. `GOOS=linux` is intentional because upstream Go has no HarmonyOS port;
 the compiler and linker target is `aarch64-linux-ohos`.
 
 ```powershell
 $nativeSdk = 'C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\native'
-$goCache = Join-Path $workspaceRoot 'caches\go1.26.6-ohos'
+$goCache = Join-Path $workspaceRoot 'caches\go1.27.5-ohos'
 $env:GOCACHE = $goCache
 
 & '.\entry\src\main\golang\build.ps1' `
@@ -210,7 +216,7 @@ $soPath = '.\entry\libs\arm64-v8a\libtailscale_go.so'
 The output must include:
 
 ```text
-go1.26.6
+go1.27.5
 path com.tailscale.hos/native
 build -buildmode=c-shared
 build -tags=ts_omit_portmapper
@@ -245,12 +251,15 @@ Verify all required C ABI exports:
 
 ```powershell
 $requiredSymbols = @(
+  'HosTailscaleDetachTunFd',
   'HosTailscaleFree',
   'HosTailscaleProbeTunFd',
   'HosTailscaleReplaceTunFd',
   'HosTailscaleSetExitNode',
   'HosTailscaleStart',
   'HosTailscaleStatus',
+  'HosTailscaleWaitStatus',
+  'HosTailscaleUpdateUnderlay',
   'HosTailscaleStop',
   'HosTailscaleVersion'
 )
@@ -332,7 +341,7 @@ git -C $goRoot add --intent-to-add -- `
 
 git -C $goRoot diff --no-ext-diff --full-index --binary `
   --src-prefix=a/ --dst-prefix=b/ `
-  --output=(Join-Path $repoRoot 'patches\go1.26.6-ohos.patch') -- .
+  --output=(Join-Path $repoRoot 'patches\go1.27.5-ohos.patch') -- .
 
 git -C $goRoot reset -- `
   src/runtime/cgo/callbacks_musl_linux.go `

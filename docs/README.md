@@ -14,7 +14,7 @@ sync with behavior-changing code changes.
    upstream Tailscale components, Go build overlay, and fd ownership.
 4. [Power and stability](power-and-stability.md) documents the P0 requirements,
    event-driven design, estimates, and physical-device measurements.
-5. [Patched Go 1.26.6 toolchain](patched-go-toolchain.md) provides the complete
+5. [Patched Go 1.27.5 toolchain](patched-go-toolchain.md) provides the complete
    download, patch, bootstrap, cross-build, and verification procedure.
 6. [Build, deployment, and release](build-and-release.md) contains reproducible
    commands and signing/release constraints.

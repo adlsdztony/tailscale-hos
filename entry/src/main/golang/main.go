@@ -14,11 +14,13 @@ import (
 	"strconv"
 	"time"
 	"unsafe"
+
+	"tailscale.com/version"
 )
 
 //export HosTailscaleVersion
 func HosTailscaleVersion() *C.char {
-	return C.CString(fmt.Sprintf("%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH))
+	return C.CString(fmt.Sprintf("%s %s/%s Tailscale %s", runtime.Version(), runtime.GOOS, runtime.GOARCH, version.Long()))
 }
 
 //export HosTailscaleProbeTunFd
@@ -58,6 +60,14 @@ func HosTailscaleStatus() *C.char {
 func HosTailscaleWaitStatus(after C.ulonglong, timeoutMillis C.int) *C.char {
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
 	return C.CString(waitTailscaleStatusJSON(uint64(after), timeout))
+}
+
+//export HosTailscaleDetachTunFd
+func HosTailscaleDetachTunFd() *C.char {
+	if err := detachTailscaleTun(); err != nil {
+		return C.CString(err.Error())
+	}
+	return C.CString("")
 }
 
 //export HosTailscaleReplaceTunFd

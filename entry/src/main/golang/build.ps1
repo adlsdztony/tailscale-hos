@@ -19,16 +19,30 @@ $tailscaleExternalNetmon = [System.IO.Path]::GetFullPath(
   (Join-Path $tailscaleRoot 'net\netmon\external_ohos.go'))
 $harmonyExternalNetmon = [System.IO.Path]::GetFullPath(
   (Join-Path $PSScriptRoot 'overlays\netmon_external_ohos.go'))
+$tailscaleMagicHosts = Join-Path $tailscaleRoot 'ipn\ipnlocal\magic_hosts_ohos.go'
+$harmonyMagicHosts = Join-Path $PSScriptRoot 'overlays\magic_hosts_ohos.go'
 
 if (-not (Test-Path -LiteralPath $clang)) {
   throw "HarmonyOS clang was not found at $clang"
 }
 if (-not (Test-Path -LiteralPath $tailscaleNetnsLinux) -or
     -not (Test-Path -LiteralPath $harmonyNetns) -or
-    -not (Test-Path -LiteralPath $harmonyExternalNetmon)) {
+    -not (Test-Path -LiteralPath $harmonyExternalNetmon) -or
+    -not (Test-Path -LiteralPath $harmonyMagicHosts)) {
   throw 'The Tailscale source tree or HarmonyOS netns overlay is missing'
 }
 
+# Auto-switching to a downloaded stock compiler would silently lose the OHOS
+# runtime and TLSDESC changes even when -GoCommand points at the patched Go.
+$env:GOTOOLCHAIN = 'local'
+$goVersion = (& $GoCommand env GOVERSION).Trim()
+if ($goVersion -ne 'go1.27.5') {
+  throw "Expected the patched go1.27.5 toolchain, found $goVersion"
+}
+$asmHelp = & $GoCommand tool asm -h 2>&1 | Out-String
+if ($asmHelp -notmatch '(?m)^\s*-tls\s+list\b') {
+  throw 'Go assembler lacks the HarmonyOS TLS patch. Pass -GoCommand pointing to the patched go.exe.'
+}
 $hostGoOS = (& $GoCommand env GOHOSTOS).Trim()
 $hostGoArch = (& $GoCommand env GOHOSTARCH).Trim()
 $env:GOOS = $hostGoOS
@@ -48,6 +62,9 @@ foreach ($requiredVersion in @('SHORT', 'LONG', 'GIT_HASH')) {
   if (-not $versionValues.ContainsKey($requiredVersion)) {
     throw "Tailscale version detection did not return VERSION_$requiredVersion"
   }
+}
+if ($versionValues['GIT_HASH'] -ne 'd2641f8fb86254fe12d145ff57e6846603ef0257') {
+  throw 'Expected the upstream Tailscale v1.106.7 checkout. See docs/patched-go-toolchain.md.'
 }
 $versionLdflags = @(
   "-X tailscale.com/version.longStamp=$($versionValues['LONG'])"
@@ -71,6 +88,7 @@ $overlayFile = [System.IO.Path]::GetTempFileName()
 $overlayJson = @{ Replace = @{
     $tailscaleNetnsLinux = $harmonyNetns
     $tailscaleExternalNetmon = $harmonyExternalNetmon
+    $tailscaleMagicHosts = $harmonyMagicHosts
   } } | ConvertTo-Json -Depth 3
 [System.IO.File]::WriteAllText($overlayFile, $overlayJson, [System.Text.UTF8Encoding]::new($false))
 try {

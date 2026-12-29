@@ -19,6 +19,7 @@ import (
 
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/feature/conn25"
+	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
@@ -187,7 +188,7 @@ func latestDiagnostic() string {
 	return diagnosticState.latest
 }
 
-func startTailscale(tunFD int, stateDir, authKey string) error {
+func startTailscale(tunFD int, stateDir, authKey, hostname string) error {
 	coreState.Lock()
 	defer coreState.Unlock()
 	if coreState.runtime != nil {
@@ -212,6 +213,11 @@ func startTailscale(tunFD int, stateDir, authKey string) error {
 		return fmt.Errorf("create state directory: %w", err)
 	}
 
+	if hostname != "" {
+		// The mobile kernel hostname is localhost. Supply the user-facing
+		// name to upstream before it constructs the first registration.
+		hostinfo.SetHostnameFn(func() (string, error) { return hostname, nil })
+	}
 	logf := logger.Logf(coreLogf)
 	stateStore, err := store.New(logf, filepath.Join(stateDir, "tailscaled.state"))
 	if err != nil {

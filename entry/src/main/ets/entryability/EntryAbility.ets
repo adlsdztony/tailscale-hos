@@ -3,9 +3,11 @@ import { statusBarManager } from '@kit.DeskTopExtensionKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 
 const DOMAIN = 0x0000;
 const TAG = 'TailscaleTray';
+const DESKTOP = deviceInfo.deviceType === '2in1';
 
 export default class EntryAbility extends UIAbility {
   private windowStage?: window.WindowStage;
@@ -17,6 +19,9 @@ export default class EntryAbility extends UIAbility {
   };
 
   private readonly handleWindowStageClose = (): boolean => {
+    if (!this.trayRegistered) {
+      return false;
+    }
     void this.hideMainWindow();
     return true;
   };
@@ -30,7 +35,9 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     if (this.trayRegistered) {
-      statusBarManager.off('statusBarIconClick', this.handleStatusBarIconClick);
+      if (canIUse('SystemCapability.PCService.StatusBarManager')) {
+        statusBarManager.off('statusBarIconClick', this.handleStatusBarIconClick);
+      }
     }
     this.unregisterWindowStageClose();
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
@@ -38,11 +45,13 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageCreate');
-    this.windowStage = windowStage;
-    try {
-      windowStage.on('windowStageClose', this.handleWindowStageClose);
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Failed to listen for window close: %{public}s', JSON.stringify(err));
+    if (DESKTOP) {
+      this.windowStage = windowStage;
+      try {
+        windowStage.on('windowStageClose', this.handleWindowStageClose);
+      } catch (err) {
+        hilog.error(DOMAIN, TAG, 'Failed to listen for window close: %{public}s', JSON.stringify(err));
+      }
     }
 
     windowStage.loadContent('pages/Index', (err) => {
@@ -62,8 +71,11 @@ export default class EntryAbility extends UIAbility {
   }
 
   private async completeWindowSetup(): Promise<void> {
+    if (!DESKTOP) {
+      return;
+    }
     await this.registerStatusBar();
-    if (this.launchedFromAutoStartup) {
+    if (this.launchedFromAutoStartup && this.trayRegistered) {
       await this.hideMainWindow();
     }
   }
@@ -82,40 +94,42 @@ export default class EntryAbility extends UIAbility {
   }
 
   private async registerStatusBar(): Promise<void> {
-    try {
-      const supported = await statusBarManager.isStatusBarCapabilitySupported(this.context);
-      if (!supported) {
-        hilog.warn(DOMAIN, TAG, '%{public}s', 'Status bar capability is not available');
-        return;
+    if (canIUse('SystemCapability.PCService.StatusBarManager')) {
+      try {
+        const supported = await statusBarManager.isStatusBarCapabilitySupported(this.context);
+        if (!supported) {
+          hilog.warn(DOMAIN, TAG, '%{public}s', 'Status bar capability is not available');
+          return;
+        }
+
+        const resourceMgr = this.context.resourceManager;
+        const whiteData = resourceMgr.getRawFileContentSync('tailscale_tray_white.svg');
+        const blackData = resourceMgr.getRawFileContentSync('tailscale_tray_black.svg');
+        const whiteSource = image.createImageSource(whiteData.buffer);
+        const blackSource = image.createImageSource(blackData.buffer);
+        const whitePixelMap = await whiteSource.createPixelMap();
+        const blackPixelMap = await blackSource.createPixelMap();
+
+        const item: statusBarManager.StatusBarItem = {
+          icons: {
+            white: whitePixelMap,
+            black: blackPixelMap
+          },
+          quickOperation: {
+            abilityName: '',
+            title: 'Tailscale HOS',
+            height: 1
+          },
+          hoverTips: 'Tailscale HOS'
+        };
+
+        statusBarManager.on('statusBarIconClick', this.handleStatusBarIconClick);
+        statusBarManager.addToStatusBar(this.context, item);
+        this.trayRegistered = true;
+        hilog.info(DOMAIN, TAG, '%{public}s', 'Status bar icon registered');
+      } catch (err) {
+        hilog.error(DOMAIN, TAG, 'Failed to register status bar icon: %{public}s', JSON.stringify(err));
       }
-
-      const resourceMgr = this.context.resourceManager;
-      const whiteData = resourceMgr.getRawFileContentSync('tailscale_tray_white.svg');
-      const blackData = resourceMgr.getRawFileContentSync('tailscale_tray_black.svg');
-      const whiteSource = image.createImageSource(whiteData.buffer);
-      const blackSource = image.createImageSource(blackData.buffer);
-      const whitePixelMap = await whiteSource.createPixelMap();
-      const blackPixelMap = await blackSource.createPixelMap();
-
-      const item: statusBarManager.StatusBarItem = {
-        icons: {
-          white: whitePixelMap,
-          black: blackPixelMap
-        },
-        quickOperation: {
-          abilityName: '',
-          title: 'Tailscale HOS',
-          height: 1
-        },
-        hoverTips: 'Tailscale HOS'
-      };
-
-      statusBarManager.on('statusBarIconClick', this.handleStatusBarIconClick);
-      statusBarManager.addToStatusBar(this.context, item);
-      this.trayRegistered = true;
-      hilog.info(DOMAIN, TAG, '%{public}s', 'Status bar icon registered');
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Failed to register status bar icon: %{public}s', JSON.stringify(err));
     }
   }
 

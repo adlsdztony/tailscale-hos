@@ -1,6 +1,6 @@
 # Tailscale HOS
 
-An experimental, unofficial native Tailscale client for HarmonyOS PC. It uses
+An experimental, unofficial native Tailscale client for HarmonyOS PC and phones. It uses
 HarmonyOS `VpnExtensionAbility` / `VpnConnection` for the system TUN interface
 and embeds the upstream Tailscale Go networking core.
 
@@ -23,7 +23,11 @@ running API 26 with the official Tailscale `v1.106.7` core.
 Traffic remains connected after the main window is closed, and the system
 status bar item can restore or exit the application.
 
-## Install
+The [phone preview](docs/phone.md) shares the PC networking core and has a
+native ArkUI layout. Build from the phone-enabled sources with a signing
+profile covering the phone. Earlier PC-only HAPs lack the phone device type.
+
+## Install on PC
 
 The beta HAP is developer-signed. The target HarmonyOS PC must be in developer
 mode and accepted by the signing profile.

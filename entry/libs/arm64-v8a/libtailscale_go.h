@@ -91,7 +91,7 @@ extern "C" {
 
 extern char* HosTailscaleVersion(void);
 extern int HosTailscaleProbeTunFd(int fd);
-extern char* HosTailscaleStart(int fd, char* stateDir, char* authKey, int underlayNetID);
+extern char* HosTailscaleStart(int fd, char* stateDir, char* authKey, int underlayNetID, char* hostname);
 extern char* HosTailscaleStatus(void);
 extern char* HosTailscaleWaitStatus(unsigned long long after, int timeoutMillis);
 extern char* HosTailscaleDetachTunFd(void);

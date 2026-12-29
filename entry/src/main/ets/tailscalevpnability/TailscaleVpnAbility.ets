@@ -1,14 +1,16 @@
 import { Want } from '@kit.AbilityKit';
-import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
+import { BusinessError, commonEventManager, deviceInfo, settings } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { connection, VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import * as nativeBridge from 'libhos_tailscale.so';
 
 const DOMAIN = 0x0000;
 const TAG = 'TailscaleVPN';
+const PHONE = deviceInfo.deviceType === 'phone';
 const AUTH_URL_EVENT = 'com.tailscale.hos.AUTH_URL';
 const STATUS_EVENT = 'com.tailscale.hos.STATUS';
 const SET_EXIT_NODE_EVENT = 'com.tailscale.hos.SET_EXIT_NODE';
+const REQUEST_STATUS_EVENT = 'com.tailscale.hos.REQUEST_STATUS';
 
 interface CoreVPNStatus {
   generation: number;
@@ -131,6 +133,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private lastStateSummary: string = '';
   private lastPublishedStatus: string = '';
   private lastAuthURL: string = '';
+  private loginRefreshPending: boolean = false;
   private lastDiagnostic: string = '';
   private lastDNSStatus: string = '';
   private appliedVpnGeneration: number = 0;
@@ -154,9 +157,22 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private pendingUnderlayRebuild: boolean = false;
   private commandSubscriber?: commonEventManager.CommonEventSubscriber;
 
+  private async deviceName(): Promise<string> {
+    try {
+      const name = (await settings.getValue(this.context, settings.general.DEVICE_NAME))?.trim();
+      if (name && name.toLowerCase() !== 'localhost' && name.toLowerCase() !== 'null') {
+        return name;
+      }
+    } catch {
+      // Some devices only expose the public model name to third-party apps.
+    }
+    return deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS Phone';
+  }
+
   async onCreate(want: Want): Promise<void> {
     hilog.info(DOMAIN, TAG, 'VPN ability created: %{public}s', want.abilityName ?? '');
     await this.subscribeToCommands();
+    const hostname = PHONE ? await this.deviceName() : '';
     if (this.destroying) {
       return;
     }
@@ -192,7 +208,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
         goVersion, fdValid.toString());
 
       const startError: string = nativeBridge.startTailscale(
-        this.tunFd, `${this.context.filesDir}/tailscale`, '', underlayNetId);
+        this.tunFd, `${this.context.filesDir}/tailscale`, '', underlayNetId, hostname);
       if (startError.length > 0) {
         throw new Error(startError);
       }
@@ -203,12 +219,21 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       const vpnError = error as Error;
       if (!this.destroying) {
         hilog.error(DOMAIN, TAG, 'Failed to create probe TUN: %{public}s', vpnError.message);
+        if (PHONE) {
+          this.lastPublishedStatus = JSON.stringify({
+            backendState: 'Error', error: 'VPN 初始化失败，请检查网络后关闭再重新打开'
+          });
+          this.sendStatus(this.lastPublishedStatus);
+        }
       }
       await this.destroyConnection();
     }
   }
 
   onDestroy(): void {
+    if (PHONE) {
+      this.sendStatus(JSON.stringify({ backendState: 'Stopped' }));
+    }
     hilog.info(DOMAIN, TAG, 'VPN ability destroyed');
     this.destroying = true;
     this.watchingStatus = false;
@@ -267,6 +292,9 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private handleTailscaleStatus(statusJSON: string): void {
     try {
       const status = JSON.parse(statusJSON) as CoreStatus;
+      if ((status.sequence ?? 0) < this.statusSequence) {
+        return;
+      }
       this.statusSequence = Math.max(this.statusSequence, status.sequence ?? 0);
       const tailscaleIPs: Array<string> = status.tailscaleIPs ?? [];
       const stateSummary: string = `${status.backendState}|${tailscaleIPs.join(',')}`;
@@ -295,7 +323,9 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       }
       this.reconfigureTunIfNeeded(status);
       this.publishStatus(status);
-      if (status.authURL !== undefined && status.authURL.length > 0 && status.authURL !== this.lastAuthURL) {
+      if (status.backendState === 'Running' || status.backendState === 'Stopped') {
+        this.lastAuthURL = '';
+      } else if (status.authURL !== undefined && status.authURL.length > 0 && status.authURL !== this.lastAuthURL) {
         this.lastAuthURL = status.authURL;
         commonEventManager.publish(AUTH_URL_EVENT, {
           bundleName: 'com.tailscale.hos',
@@ -594,6 +624,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       this.scheduleUnderlayChange(netId, true);
       return;
     }
+    if (PHONE && netId !== this.currentUnderlayNetId) {
+      this.checkPhoneDefault();
+      return;
+    }
     // HarmonyOS may retain the same network ID across suspend. A fresh
     // availability callback is still a resume signal and also cancels a
     // coalesced netLost event for that ID.
@@ -610,6 +644,11 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     const key: string = `${netId}:${kind}`;
     const previous: string | undefined = this.underlayMetadata.get(key);
     this.underlayMetadata.set(key, signature);
+    if (PHONE && previous !== signature && netId !== this.currentUnderlayNetId &&
+      this.currentUnderlayNetId >= 0) {
+      this.checkPhoneDefault();
+      return;
+    }
     if (this.currentUnderlayNetId < 0) {
       this.scheduleUnderlayChange(netId, true);
       return;
@@ -627,7 +666,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     this.availableUnderlays.delete(netId);
     this.underlayMetadata.delete(`${netId}:capabilities`);
     this.underlayMetadata.delete(`${netId}:properties`);
-    if (netId !== this.currentUnderlayNetId) {
+    if (netId !== this.currentUnderlayNetId && netId !== this.pendingUnderlayNetId) {
       return;
     }
     let nextUnderlay: number = -1;
@@ -642,6 +681,28 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     }
   }
 
+  // Both Wi-Fi and cellular may stay available. Only follow a system default
+  // already observed by the INTERNET + NOT_VPN monitor. Never bind to the VPN
+  // itself or pick cellular just because its callback arrived last.
+  private phoneDefault(): number {
+    try {
+      const id: number = connection.getDefaultNetSync().netId;
+      if (this.availableUnderlays.has(id)) {
+        return id;
+      }
+    } catch {
+      // A handover can briefly have no default. Use the existing loss path.
+    }
+    return -1;
+  }
+
+  private checkPhoneDefault(): void {
+    const id: number = this.phoneDefault();
+    if (id >= 0 && id !== this.currentUnderlayNetId) {
+      this.scheduleUnderlayChange(id, true);
+    }
+  }
+
   private scheduleUnderlayChange(netId: number, rebuildTun: boolean): void {
     this.pendingUnderlayNetId = netId;
     this.pendingUnderlayRebuild = this.pendingUnderlayRebuild || rebuildTun ||
@@ -651,14 +712,24 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     }
     this.underlayChangeTimer = setTimeout((): void => {
       this.underlayChangeTimer = -1;
-      const nextNetId: number = this.pendingUnderlayNetId;
-      const shouldRebuild: boolean = this.pendingUnderlayRebuild;
+      let nextNetId: number = this.pendingUnderlayNetId;
+      let shouldRebuild: boolean = this.pendingUnderlayRebuild;
       this.pendingUnderlayNetId = -2;
       this.pendingUnderlayRebuild = false;
       if (this.destroying || nextNetId < -1) {
         return;
       }
       const previousNetId: number = this.currentUnderlayNetId;
+      if (PHONE) {
+        const preferred: number = this.phoneDefault();
+        if (preferred >= 0) {
+          if (preferred === previousNetId && nextNetId !== previousNetId && nextNetId >= 0) {
+            return;
+          }
+          nextNetId = preferred;
+          shouldRebuild = shouldRebuild || preferred !== previousNetId;
+        }
+      }
       const updateError: string = nativeBridge.updateTailscaleUnderlay(nextNetId);
       if (updateError.length > 0) {
         hilog.error(DOMAIN, TAG, 'Failed to update physical underlay: %{public}s', updateError);
@@ -668,6 +739,18 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       hilog.info(DOMAIN, TAG, 'Physical underlay changed from %{public}d to %{public}d',
         previousNetId, nextNetId);
       if (nextNetId >= 0 && shouldRebuild) {
+        // During a direct mobile handover Go has already rebound its sockets
+        // above. Destroying a working system VPN here flushes DNS and aborts
+        // browser requests, twice with stabilization. Preserve the interface
+        // only for the currently applied configuration. Invalid-fd events
+        // and subsequent route/DNS generations still trigger replacement.
+        if (PHONE && previousNetId >= 0 && previousNetId !== nextNetId &&
+          this.appliedVpnGeneration > 0 && this.latestVPNStatus?.generation === this.appliedVpnGeneration &&
+          this.connection !== undefined && this.tunFd >= 0 && !this.reconfiguringTun &&
+          !this.pendingTunRecovery && this.vpnRetryTimer === -1 && nativeBridge.probeTunFd(this.tunFd)) {
+          hilog.info(DOMAIN, TAG, 'Retained active VPN TUN across phone network handover');
+          return;
+        }
         this.scheduleTunRecovery(750, true);
       } else if (nextNetId < 0) {
         this.pendingTunRecovery = true;
@@ -704,7 +787,7 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
   private async subscribeToCommands(): Promise<void> {
     try {
       const subscriber: commonEventManager.CommonEventSubscriber = await commonEventManager.createSubscriber({
-        events: [SET_EXIT_NODE_EVENT],
+        events: [SET_EXIT_NODE_EVENT, REQUEST_STATUS_EVENT],
         publisherBundleName: 'com.tailscale.hos'
       });
       if (this.destroying) {
@@ -714,7 +797,26 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       this.commandSubscriber = subscriber;
       commonEventManager.subscribe(subscriber,
         (error: BusinessError, data: commonEventManager.CommonEventData): void => {
-          if ((error !== undefined && error !== null) || data.data === undefined) {
+          if ((error !== undefined && error !== null) || this.destroying) {
+            return;
+          }
+          if (data.event === REQUEST_STATUS_EVENT) {
+            if (data.data === 'login' && this.lastAuthURL.length > 0) {
+              commonEventManager.publish(AUTH_URL_EVENT, {
+                bundleName: 'com.tailscale.hos', data: this.lastAuthURL
+              }, (_error: BusinessError): void => {});
+            }
+            if (this.lastPublishedStatus.length > 0) {
+              this.sendStatus(this.lastPublishedStatus);
+            }
+            // A phone returning from the browser may have missed a status
+            // notification while backgrounded. Refresh once, without polling.
+            if (this.watchingStatus && this.lastAuthURL && !this.loginRefreshPending) {
+              void this.refreshAfterLogin();
+            }
+            return;
+          }
+          if (data.event !== SET_EXIT_NODE_EVENT || data.data === undefined) {
             return;
           }
           const controlError: string = nativeBridge.setTailscaleExitNode(data.data);
@@ -725,6 +827,20 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
     } catch (error) {
       const subscribeError = error as Error;
       hilog.error(DOMAIN, TAG, 'Failed to subscribe to VPN commands: %{public}s', subscribeError.message);
+    }
+  }
+
+  private async refreshAfterLogin(): Promise<void> {
+    this.loginRefreshPending = true;
+    try {
+      const snapshot = await nativeBridge.waitTailscaleStatus(0, 1);
+      if (!this.destroying && this.watchingStatus) {
+        this.handleTailscaleStatus(snapshot);
+      }
+    } catch {
+      hilog.warn(DOMAIN, TAG, 'Unable to refresh sign-in state');
+    } finally {
+      this.loginRefreshPending = false;
     }
   }
 
@@ -743,6 +859,10 @@ export default class TailscaleVpnAbility extends VpnExtensionAbility {
       return;
     }
     this.lastPublishedStatus = publishedStatusJSON;
+    this.sendStatus(publishedStatusJSON);
+  }
+
+  private sendStatus(publishedStatusJSON: string): void {
     commonEventManager.publish(STATUS_EVENT, {
       bundleName: 'com.tailscale.hos',
       data: publishedStatusJSON

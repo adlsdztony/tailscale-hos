@@ -16,7 +16,7 @@ sequenceDiagram
     V->>H: create probe VPN (10.200.0.1/32, 100.64.0.0/10)
     H-->>V: TUN fd
     V->>H: protectProcessNet
-    V->>N: startTailscale(fd, stateDir, "", netId)
+    V->>N: startTailscale(fd, stateDir, "", netId, hostname)
     N->>G: dup(fd), start LocalBackend/wgengine/netstack
     G-->>V: status JSON with router/DNS generation
     V->>N: detachTailscaleTunFd

@@ -34,7 +34,7 @@ func HosTailscaleProbeTunFd(fd C.int) C.int {
 }
 
 //export HosTailscaleStart
-func HosTailscaleStart(fd C.int, stateDir *C.char, authKey *C.char, underlayNetID C.int) *C.char {
+func HosTailscaleStart(fd C.int, stateDir *C.char, authKey *C.char, underlayNetID C.int, hostname *C.char) *C.char {
 	if underlayNetID < 0 {
 		return C.CString("invalid HarmonyOS underlay network ID")
 	}
@@ -45,7 +45,7 @@ func HosTailscaleStart(fd C.int, stateDir *C.char, authKey *C.char, underlayNetI
 	if duplicate < 0 {
 		return C.CString("failed to duplicate the HarmonyOS TUN fd")
 	}
-	if err := startTailscale(int(duplicate), C.GoString(stateDir), C.GoString(authKey)); err != nil {
+	if err := startTailscale(int(duplicate), C.GoString(stateDir), C.GoString(authKey), C.GoString(hostname)); err != nil {
 		return C.CString(err.Error())
 	}
 	return C.CString("")

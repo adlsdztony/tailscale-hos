@@ -12,7 +12,7 @@ constexpr const char *HOS_LOG_TAG = "TailscaleNative";
 
 using GoVersionFn = char *(*)();
 using GoProbeTunFdFn = int (*)(int);
-using GoStartFn = char *(*)(int, const char *, const char *, int);
+using GoStartFn = char *(*)(int, const char *, const char *, int, const char *);
 using GoStatusFn = char *(*)();
 using GoWaitStatusFn = char *(*)(unsigned long long, int);
 using GoReplaceTunFdFn = char *(*)(int);
@@ -142,24 +142,25 @@ napi_value GetDefaultNetId(napi_env env, napi_callback_info info) {
 }
 
 napi_value StartTailscale(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value argv[4];
+    size_t argc = 5;
+    napi_value argv[5];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
 
     int32_t fd = -1;
     std::string stateDir;
     std::string authKey;
+    std::string hostname;
     int32_t underlayNetId = -1;
     GoApi &api = GetGoApi();
     std::string errorText;
     if (!api.error.empty()) {
         errorText = api.error;
-    } else if (argc != 4 || napi_get_value_int32(env, argv[0], &fd) != napi_ok ||
+    } else if (argc != 5 || napi_get_value_int32(env, argv[0], &fd) != napi_ok ||
                !GetString(env, argv[1], stateDir) || !GetString(env, argv[2], authKey) ||
-               napi_get_value_int32(env, argv[3], &underlayNetId) != napi_ok) {
+               napi_get_value_int32(env, argv[3], &underlayNetId) != napi_ok || !GetString(env, argv[4], hostname)) {
         errorText = "invalid startTailscale arguments";
     } else {
-        char *goError = api.start(fd, stateDir.c_str(), authKey.c_str(), underlayNetId);
+        char *goError = api.start(fd, stateDir.c_str(), authKey.c_str(), underlayNetId, hostname.c_str());
         errorText = goError;
         api.freeValue(goError);
     }

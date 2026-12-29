@@ -20,6 +20,8 @@ sync with behavior-changing code changes.
    commands and signing/release constraints.
 7. [Maintenance and troubleshooting](maintenance.md) lists invariants, log tags,
    failure signatures, and the regression test matrix.
+8. [Phone preview](phone.md) covers phone signing, login recovery, the native
+   layout and how to verify traffic from a regular application.
 
 ## Source of truth
 
